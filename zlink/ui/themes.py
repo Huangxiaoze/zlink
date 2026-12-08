@@ -57,11 +57,19 @@ def _shade(color: str, factor: float) -> str:
     return "#%02X%02X%02X" % (r, g, b)
 
 
-def _contrast_text(bg: str, light: str = "#FFFFFF", dark: str = "#14212B") -> str:
-    """Pick readable text for a solid accent/button background (YIQ)."""
-    r, g, b = _hex_to_rgb(bg)
-    yiq = (r * 299 + g * 587 + b * 114) / 1000.0
-    return dark if yiq >= 160 else light
+def _relative_luminance(color: str) -> float:
+    def linear(channel: int) -> float:
+        value = channel / 255
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+    r, g, b = map(linear, _hex_to_rgb(color))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast_text(bg: str) -> str:
+    """Choose the higher-contrast text color against a solid fill."""
+    luminance = _relative_luminance(bg) + 0.05
+    return "#000000" if luminance / 0.05 > 1.05 / luminance else "#FFFFFF"
 
 
 @dataclass(frozen=True)
@@ -118,134 +126,134 @@ def button_pressed(c: ThemeColors) -> str:
 
 LIGHT = ThemeColors(
     id="light",
-    bg="#EEF2F4",
+    bg="#EEF3FA",
     card="#FFFFFF",
-    text="#14212B",
-    muted="#6A7A86",
-    line="#D5DEE5",
-    accent="#0F9D7A",
-    accent_2="#0B7F63",
-    danger="#D64545",
-    danger_hover="#B93737",
-    warn="#C48A00",
-    online="#0B8F5B",
-    offline="#C0392B",
-    online_bg="#D8F3E7",
-    offline_bg="#F8E0DE",
-    unknown_bg="#E8EEF2",
+    text="#152039",
+    muted="#4C5E76",
+    line="#D4DFED",
+    accent="#006A85",
+    accent_2="#005468",
+    danger="#BA344A",
+    danger_hover="#9E283C",
+    warn="#855200",
+    online="#17664D",
+    offline="#A12B3D",
+    online_bg="#DFF5EB",
+    offline_bg="#FCE8EC",
+    unknown_bg="#E8EFF8",
     input_bg="#FFFFFF",
-    input_border="#D5DEE5",
-    btn_bg="#F4F7F9",
-    btn_hover="#E8EEF2",
-    card_tile="#F7FAFB",
-    card_tile_hover="#EEF7F3",
-    card_selected="#E3F5EE",
-    scroll="#C5D0D8",
-    side="#0F1C24",
-    side_2="#162832",
-    side_line="#2A3D4A",
-    side_text="#F2F7FA",
-    side_muted="#8FA3B0",
-    side_soft="#D7E4EC",
-    side_input_bg="#0C171E",
-    side_input_text="#E8F1F5",
-    side_input_border="#2A3D4A",
-    side_check="#9BB0BD",
-    pass_value="#7DFFCE",
-    host_ok="#7DFFCE",
-    ghost_bg="#21313B",
-    ghost_hover="#2A3E4A",
-    ghost_border="#314552",
-    ghost_text="#E7F0F5",
-    splitter="#D5DEE5",
+    input_border="#BACADB",
+    btn_bg="#F4F7FC",
+    btn_hover="#E6EFF9",
+    card_tile="#F8FAFE",
+    card_tile_hover="#EAF5FA",
+    card_selected="#DDEFF7",
+    scroll="#AABDD2",
+    side="#131B37",
+    side_2="#202C4C",
+    side_line="#425475",
+    side_text="#F5F8FF",
+    side_muted="#A7B9D3",
+    side_soft="#DFE8F6",
+    side_input_bg="#0C162C",
+    side_input_text="#EFF5FF",
+    side_input_border="#486084",
+    side_check="#A9BFD9",
+    pass_value="#9CFFD4",
+    host_ok="#9CFFD4",
+    ghost_bg="#263757",
+    ghost_hover="#344B6B",
+    ghost_border="#50668A",
+    ghost_text="#ECF4FF",
+    splitter="#CFDCEB",
 )
 
 DARK = ThemeColors(
     id="dark",
-    bg="#10181F",
-    card="#182229",
-    text="#E8F0F4",
-    muted="#9AADB8",
-    line="#2C3C48",
-    accent="#2BC49A",
-    accent_2="#21A682",
-    danger="#E05555",
-    danger_hover="#C94444",
-    warn="#E0B04A",
-    online="#3DDC97",
-    offline="#FF7A7A",
-    online_bg="#1A3A2E",
-    offline_bg="#3A2224",
-    unknown_bg="#243038",
-    input_bg="#121C24",
-    input_border="#2C3C48",
-    btn_bg="#1C2A34",
-    btn_hover="#263846",
-    card_tile="#1C2A34",
-    card_tile_hover="#243642",
-    card_selected="#1A3830",
-    scroll="#3A4E5C",
-    side="#0B1218",
-    side_2="#132029",
-    side_line="#2A3B48",
-    side_text="#F2F7FA",
-    side_muted="#8FA3B0",
-    side_soft="#C9D8E2",
-    side_input_bg="#0A141B",
-    side_input_text="#E8F1F5",
-    side_input_border="#2A3B48",
-    side_check="#9BB0BD",
-    pass_value="#7DFFCE",
-    host_ok="#7DFFCE",
-    ghost_bg="#1A2A34",
-    ghost_hover="#243642",
-    ghost_border="#314552",
-    ghost_text="#E7F0F5",
-    splitter="#2C3C48",
+    bg="#0D1324",
+    card="#161F34",
+    text="#EDF3FF",
+    muted="#A5B6CF",
+    line="#354563",
+    accent="#60DEEF",
+    accent_2="#89EBF4",
+    danger="#F1788C",
+    danger_hover="#FF91A0",
+    warn="#F6C467",
+    online="#82ECC0",
+    offline="#FF9CAA",
+    online_bg="#1A3B35",
+    offline_bg="#422939",
+    unknown_bg="#25334C",
+    input_bg="#10192C",
+    input_border="#455A7A",
+    btn_bg="#212E48",
+    btn_hover="#2C3D5C",
+    card_tile="#1D2941",
+    card_tile_hover="#273854",
+    card_selected="#204450",
+    scroll="#536A8D",
+    side="#0B1122",
+    side_2="#161F37",
+    side_line="#36486B",
+    side_text="#F4F8FF",
+    side_muted="#A5B7D4",
+    side_soft="#DCE8FF",
+    side_input_bg="#0B1222",
+    side_input_text="#EEF4FF",
+    side_input_border="#415776",
+    side_check="#B0C4E1",
+    pass_value="#9CFFD4",
+    host_ok="#9CFFD4",
+    ghost_bg="#1D2B44",
+    ghost_hover="#2B4061",
+    ghost_border="#4A6186",
+    ghost_text="#EDF5FF",
+    splitter="#354563",
 )
 
 FOREST = ThemeColors(
     id="forest",
-    bg="#E7F0E9",
-    card="#F6FBF7",
-    text="#14261B",
-    muted="#5C7264",
-    line="#C2D4C8",
-    accent="#2F8F5B",
-    accent_2="#247449",
-    danger="#C94B4B",
-    danger_hover="#B03F3F",
-    warn="#B88420",
-    online="#1F8A4C",
-    offline="#B33B3B",
-    online_bg="#D7EFE0",
-    offline_bg="#F5E1E0",
-    unknown_bg="#E2EBE5",
+    bg="#EBF4EF",
+    card="#FBFEFC",
+    text="#16342B",
+    muted="#4C675B",
+    line="#CBDFD4",
+    accent="#17664F",
+    accent_2="#115440",
+    danger="#B63B4A",
+    danger_hover="#982A3C",
+    warn="#815000",
+    online="#1A6547",
+    offline="#A33242",
+    online_bg="#DEF3E8",
+    offline_bg="#F8E9EB",
+    unknown_bg="#E5EFE9",
     input_bg="#FFFFFF",
-    input_border="#C2D4C8",
-    btn_bg="#EEF5F0",
-    btn_hover="#E0EDE4",
-    card_tile="#EEF6F1",
-    card_tile_hover="#E4F1E9",
-    card_selected="#D7EDE0",
-    scroll="#B4C7B9",
-    side="#13241C",
-    side_2="#1A3226",
-    side_line="#2C4638",
-    side_text="#F1FFF5",
-    side_muted="#9BB5A4",
-    side_soft="#D0E4D7",
-    side_input_bg="#0F1C16",
-    side_input_text="#EAF6EE",
-    side_input_border="#2C4638",
-    side_check="#A7C0B1",
-    pass_value="#8AFFC0",
-    host_ok="#8AFFC0",
-    ghost_bg="#1E3428",
-    ghost_hover="#274433",
-    ghost_border="#355544",
-    ghost_text="#EAF6EE",
-    splitter="#C2D4C8",
+    input_border="#B7CEC2",
+    btn_bg="#F2F8F4",
+    btn_hover="#E3F0E8",
+    card_tile="#F4FAF6",
+    card_tile_hover="#E8F5ED",
+    card_selected="#D5EEE1",
+    scroll="#9EBCAF",
+    side="#132E28",
+    side_2="#203E35",
+    side_line="#3C6053",
+    side_text="#F2FFF7",
+    side_muted="#AACABA",
+    side_soft="#DAEEE3",
+    side_input_bg="#0D241D",
+    side_input_text="#EFFCF3",
+    side_input_border="#4B6D60",
+    side_check="#AACDBD",
+    pass_value="#9CFFD4",
+    host_ok="#9CFFD4",
+    ghost_bg="#24463A",
+    ghost_hover="#325548",
+    ghost_border="#527769",
+    ghost_text="#EEFBF3",
+    splitter="#C8DBD0",
 )
 
 OCEAN = ThemeColors(
@@ -1064,13 +1072,18 @@ def build_stylesheet(theme_id: str | None = None) -> str:
     header_primary_bg = _rgba(c.accent, 0.14)
     header_primary_hover = _rgba(c.accent, 0.22)
     header_primary_pressed = _rgba(c.accent, 0.30)
-    # Light accents (e.g. noir) need dark label text; dark accents keep white.
-    on_accent = _contrast_text(c.accent)
-    on_accent_2 = _contrast_text(c.accent_2)
+    on_accent = contrast_text(c.accent)
+    on_accent_2 = contrast_text(c.accent_2)
+    side_luminance = _relative_luminance(c.side) + 0.05
+    side_warn = c.warn if (_relative_luminance(c.warn) + 0.05) / side_luminance >= 4.5 else "#F6C467"
+    side_danger = c.danger if (_relative_luminance(c.danger) + 0.05) / side_luminance >= 4.5 else "#FF9CAA"
     return f"""
 QMainWindow, QWidget#root {{
     background: {c.bg};
     color: {c.text};
+}}
+QMainWindow#mainWindow {{
+    background: transparent;
 }}
 QDialog {{
     background: {c.card};
@@ -1082,16 +1095,12 @@ QLabel {{
 QLabel#brand {{
     color: {c.side_text};
     font-size: 22px;
-    font-weight: 800;
-}}
-QLabel#brandTag {{
-    color: {c.side_muted};
-    font-size: 11px;
+    font-weight: 600;
 }}
 QLabel#sectionTitle {{
     color: {c.side_text};
-    font-size: 13px;
-    font-weight: 700;
+    font-size: 14px;
+    font-weight: 600;
 }}
 QLabel#sideMuted, QLabel#muted {{
     color: {c.side_muted};
@@ -1100,37 +1109,30 @@ QLabel#sideMuted, QLabel#muted {{
 QLabel#sideSoft {{
     color: {c.side_soft};
     font-size: 13px;
-    font-weight: 600;
 }}
 QLabel#sideIp {{
     color: {c.side_soft};
-    font-size: 12px;
+    font-size: 13px;
 }}
 QLabel#codeValue {{
     color: {c.side_text};
-    font-size: 26px;
-    font-weight: 800;
+    font-size: 25px;
+    font-weight: 600;
 }}
 QLabel#passValue {{
     color: {c.pass_value};
-    font-size: 22px;
-    font-weight: 800;
+    font-size: 20px;
+    font-weight: 600;
 }}
 QLabel#pageTitle {{
     color: {c.text};
     font-size: 22px;
-    font-weight: 800;
+    font-weight: 600;
 }}
 QFrame#headerActionGroup {{
     background: {header_group_bg};
     border: 1px solid {c.line};
     border-radius: 12px;
-}}
-QLabel#connectHint {{
-    color: {c.muted};
-    font-size: 12px;
-    line-height: 1.45;
-    padding: 0 2px;
 }}
 QPushButton#headerSettingsBtn {{
     background: transparent;
@@ -1222,29 +1224,25 @@ QPushButton#headerActionBtn:pressed {{
 }}
 QPushButton#headerActionPrimary {{
     background: {header_primary_bg};
-    color: {c.accent};
-    border: none;
+    border: 1px solid transparent;
     border-radius: 8px;
-    padding: 6px 14px;
-    font-size: 12px;
-    font-weight: 700;
-    min-height: 26px;
+    padding: 0;
+}}
+QPushButton#headerActionPrimary:focus {{
+    border-color: {c.accent};
 }}
 QPushButton#headerActionPrimary:hover {{
     background: {header_primary_hover};
-    color: {c.accent_2};
 }}
 QPushButton#headerActionPrimary:pressed {{
     background: {header_primary_pressed};
-    color: {c.accent_2};
-    padding: 6px 14px;
 }}
-QLabel#pageSub, QLabel#pageMuted, QLabel#statusBar, QLabel#cardHint {{
+QLabel#pageMuted {{
     color: {c.muted};
     font-size: 12px;
 }}
 QLabel#hostWarn {{
-    color: {c.warn};
+    color: {side_warn};
     font-size: 12px;
     font-weight: 600;
 }}
@@ -1254,7 +1252,7 @@ QLabel#hostOk {{
     font-weight: 600;
 }}
 QLabel#hostDanger {{
-    color: {c.danger};
+    color: {side_danger};
     font-size: 12px;
     font-weight: 600;
 }}
@@ -1413,7 +1411,7 @@ QPushButton#primary {{
     background: {c.accent};
     color: {on_accent};
     border: none;
-    font-weight: 700;
+    font-weight: 600;
 }}
 QPushButton#primary:hover {{
     background: {c.accent_2};
@@ -1421,20 +1419,22 @@ QPushButton#primary:hover {{
 }}
 QPushButton#primary:pressed {{
     background: {primary_pressed};
-    color: {on_accent_2};
+    color: {contrast_text(primary_pressed)};
     padding: 9px 13px 7px 15px;
 }}
 QPushButton#danger {{
     background: {c.danger};
-    color: #FFFFFF;
+    color: {contrast_text(c.danger)};
     border: none;
-    font-weight: 700;
+    font-weight: 600;
 }}
 QPushButton#danger:hover {{
     background: {c.danger_hover};
+    color: {contrast_text(c.danger_hover)};
 }}
 QPushButton#danger:pressed {{
     background: {danger_pressed};
+    color: {contrast_text(danger_pressed)};
     padding: 9px 13px 7px 15px;
 }}
 QPushButton#ghostDark {{
@@ -1466,27 +1466,18 @@ QFrame#deviceCard[selected="true"] {{
 QLabel#cardName {{
     color: {c.text};
     font-size: 15px;
-    font-weight: 700;
+    font-weight: 600;
 }}
 QLabel#cardHost, QLabel#cardMeta {{
     color: {c.muted};
-    font-size: 12px;
+    font-size: 13px;
 }}
 QLabel#cardMeta {{
-    font-size: 11px;
+    font-size: 12px;
 }}
 QLabel#cardStatus {{
-    font-size: 11px;
-    font-weight: 700;
-    padding: 2px 8px;
-    border-radius: 8px;
-}}
-QLabel#cardOs {{
-    color: {c.muted};
-    background: {c.card_tile};
-    border: 1px solid {c.line};
-    font-size: 11px;
-    font-weight: 700;
+    font-size: 12px;
+    font-weight: 600;
     padding: 2px 8px;
     border-radius: 8px;
 }}
@@ -1591,7 +1582,7 @@ QLabel#confirmEyebrow {{
 QLabel#confirmTitle {{
     color: {c.text};
     font-size: 18px;
-    font-weight: 800;
+    font-weight: 600;
 }}
 QLabel#confirmMessage {{
     color: {c.muted};
@@ -1657,20 +1648,20 @@ QPushButton#confirmOk:hover {{
 }}
 QPushButton#confirmOk:pressed {{
     background: {primary_pressed};
-    color: {on_accent_2};
+    color: {contrast_text(primary_pressed)};
     padding: 10px 17px 8px 19px;
 }}
 QPushButton#confirmOk[danger="true"] {{
     background: {c.danger};
-    color: #FFFFFF;
+    color: {contrast_text(c.danger)};
 }}
 QPushButton#confirmOk[danger="true"]:hover {{
     background: {c.danger_hover};
-    color: #FFFFFF;
+    color: {contrast_text(c.danger_hover)};
 }}
 QPushButton#confirmOk[danger="true"]:pressed {{
     background: {danger_pressed};
-    color: #FFFFFF;
+    color: {contrast_text(danger_pressed)};
 }}
 QPushButton#remoteNavBtn {{
     background: {c.btn_bg};

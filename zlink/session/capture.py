@@ -23,6 +23,9 @@ class ScreenCapturer:
         self._lock = threading.Lock()
         self._latest: EncodedFrame | None = None
         self._seq = 0
+        self.monitors: list[dict] = []
+        self._monitor_index = 0
+        self.failed = False
         self.src_width = 0
         self.src_height = 0
         self.on_stats: Callable[[dict], None] | None = None
@@ -49,12 +52,28 @@ class ScreenCapturer:
     def update_stream(self, stream: StreamConfig) -> None:
         self.stream = stream.clamp()
 
+    def monitor(self, index: object) -> dict | None:
+        if type(index) is int and 0 <= index < len(self.monitors):
+            return self.monitors[index]
+        return None
+
+    @property
+    def selected_monitor(self) -> int:
+        return self._monitor_index
+
+    def select_monitor(self, index: object) -> None:
+        if self.monitor(index) is not None:
+            with self._lock:
+                self._monitor_index = index
+                self._latest = None
+
     def _run(self) -> None:
         interval = 1.0 / max(1.0, self.stream.max_fps)
         try:
             mss_cls = getattr(mss, "MSS", None) or mss.mss
             with mss_cls() as sct:
-                monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                self.monitors = [dict(item) for item in (sct.monitors[1:] or sct.monitors)]
+                monitor = self.monitors[0]
                 self.src_width = int(monitor["width"])
                 self.src_height = int(monitor["height"])
                 log.info("capture monitor %sx%s", self.src_width, self.src_height)
@@ -63,7 +82,8 @@ class ScreenCapturer:
                     t0 = time.perf_counter()
                     stream = self.stream
                     interval = 1.0 / max(1.0, stream.max_fps)
-                    shot = sct.grab(monitor)
+                    index = self._monitor_index
+                    shot = sct.grab(self.monitors[index])
                     encoded = encode_bgra(
                         shot.bgra,
                         shot.width,
@@ -72,6 +92,9 @@ class ScreenCapturer:
                         quality=stream.jpeg_quality,
                     )
                     with self._lock:
+                        if index != self._monitor_index:
+                            continue
+                        encoded.monitor = index
                         self._seq += 1
                         # Attach sequence via width/height already; seq tracked externally by host
                         self._latest = encoded
@@ -87,6 +110,7 @@ class ScreenCapturer:
                     if delay > 0:
                         self._stop.wait(delay)
         except Exception:
+            self.failed = True
             log.exception("capture loop failed")
             self._stop.set()
 

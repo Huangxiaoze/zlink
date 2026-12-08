@@ -6,7 +6,7 @@
 ;   dist\ZLink-Setup-x.y.z.exe (this script's output)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.6.3"
+  #define MyAppVersion "0.6.4"
 #endif
 
 #ifndef MyAppName
@@ -37,7 +37,7 @@ DisableProgramGroupPage=yes
 LicenseFile=
 OutputDir={#RepoRoot}\dist
 OutputBaseFilename={#MyAppName}-Setup-{#MyAppVersion}
-SetupIconFile={#RepoRoot}\resources\icon\app.ico
+SetupIconFile={#RepoRoot}\resources\icon\app-v2.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern

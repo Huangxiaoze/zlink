@@ -3,21 +3,24 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple, Set
 
 from .. import PROTOCOL_VERSION
 from ..core.config import ClientConfig
 from ..core.net import Connection, connect_to
-from ..core.protocol import MsgType, ProtocolError, decode_json, unpack_file_message, unpack_frame_message
+from ..core.protocol import MsgType, ProtocolError, decode_json, pack_file_message, unpack_file_message, unpack_frame_message
 from ..features.clipboard_sync import ClipboardBridge
 from ..features.file_transfer import (
     FEATURE_FILE_TRANSFER,
     FileAssembler,
     file_size_over_limit,
+    pack_download_request,
     send_file,
 )
-from ..features.remote_files import RemoteFileBrowser
+from ..features.remote_files import RemoteFileBrowser, accept_file_copy, accepts_file_copy, local_drop_paths
 from ..features.terminal_pty import FEATURE_TERMINAL
 from ..features.terminal_view import RemoteTerminalWindow
 from ..ui.app_icon import apply_app_icon
@@ -107,7 +110,7 @@ from ..ui.qt_bind import (
     qt_key_in,
     widget_painter,
 )
-from ..ui.themes import CURRENT
+from ..ui import themes
 from ..ui.window_chrome import apply_window_chrome, ensure_windows_app_id
 from .win_input_capture import AltTabCapture
 
@@ -115,7 +118,21 @@ log = logging.getLogger(__name__)
 _KEY_CONSTANTS = qt_key_constants()
 
 
+@dataclass
+class TransferTask:
+    path: str
+    name: str
+    upload: bool
+    state: str = "active"
+    percent: int = 0
+    file_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    cancel: threading.Event = field(default_factory=threading.Event)
+    error: str = ""
+
+
 class FrameBus(QObject):
+    transfer_update = Signal(object, str, int, str)
+    upload_finished = Signal(object)
     frame_jpeg = Signal(object, object)  # bytes, dict — object for PySide2 safety
     status = Signal(str)
     session_ended = Signal(str)
@@ -159,9 +176,27 @@ class RemoteCanvas(QWidget):
         self.setAttribute(WA_NoSystemBackground, True)
         self.setAutoFillBackground(False)
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)
         self.setFocusPolicy(StrongFocus)
         self.setMinimumSize(320, 240)
         self.setCursor(ArrowCursor)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        host = self.host_window
+        if host and host.can_queue_upload() and accepts_file_copy(event) and local_drop_paths(event):
+            accept_file_copy(event)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        host = self.host_window
+        if host and accepts_file_copy(event) and host.queue_dropped_files(local_drop_paths(event)):
+            accept_file_copy(event)
+        else:
+            event.ignore()
 
     def set_remote_cursor(self, norm_x: float, norm_y: float) -> None:
         self._remote_cx = max(0.0, min(1.0, float(norm_x)))
@@ -699,11 +734,19 @@ class RemoteClientPage(QWidget):
         self._features: Set[str] = set()
         self._file_assembler: Optional[FileAssembler] = None
         self._file_sending = False
+        self._transfers: list[TransferTask] = []
+        self._task_labels: dict[str, QMenu] = {}
         self._file_send_stop = threading.Event()
         self._file_browser: Optional[RemoteFileBrowser] = None
         self._terminal: Optional[RemoteTerminalWindow] = None
         self._pressed_keys: Set[str] = set()
         self._input_armed = True
+        self._input_allowed = False
+        self._displayed_monitor = 0
+        self._requested_monitor = 0
+        self._monitors: list[dict] = []
+        self._stats_text = "—"
+        self._diagnostic = ""
         self._host_pointer_active = False
 
         layout = QVBoxLayout(self)
@@ -724,6 +767,13 @@ class RemoteClientPage(QWidget):
             on_browse_files=self._open_remote_files,
             on_terminal=self._open_terminal,
         )
+        tools_menu = self._tools_btn._menu
+        self._stats_action = tools_menu.addAction("")
+        self._stats_action.setEnabled(False)
+        self._monitor_menu = tools_menu.addMenu("")
+        self._transfer_menu = tools_menu.addMenu("")
+        self._transfer_menu.aboutToShow.connect(self._update_transfer_menu)
+        tools_menu.aboutToShow.connect(self._update_session_menu)
         self._fs_chrome = ViewerFullscreenChromeBar(
             self.canvas,
             menu=self._tools_btn._menu,
@@ -740,6 +790,9 @@ class RemoteClientPage(QWidget):
         self._bus.stop_file_xfer.connect(self._on_stop_file_xfer)
         self._bus.file_payload.connect(self._on_file_payload)
         self._bus.file_progress.connect(self._on_status)
+        self._bus.file_progress.connect(lambda _text: self._update_viewer_overlays())
+        self._bus.transfer_update.connect(self._update_transfer)
+        self._bus.upload_finished.connect(self._on_upload_finished)
         self._bus.file_list_result.connect(self._on_file_list_result)
         self._bus.file_download_error.connect(self._on_file_download_error)
         self._bus.term_payload.connect(self._on_term_payload)
@@ -935,6 +988,7 @@ class RemoteClientPage(QWidget):
         self._ensure_canvas_keyboard(False)
         self._stop.set()
         self._stop_clipboard()
+        self._file_send_stop.set()
         if self._terminal is not None:
             try:
                 self._terminal.force_close()
@@ -955,6 +1009,9 @@ class RemoteClientPage(QWidget):
                 pass
             conn.close()
         self._present_timer.stop()
+        if self._file_assembler is not None:
+            self._file_assembler.clear()
+            self._file_assembler = None
 
     def _stop_clipboard(self) -> None:
         if self._clip is not None:
@@ -1000,6 +1057,137 @@ class RemoteClientPage(QWidget):
             self._pending_jpeg = bytes(jpeg) if jpeg is not None else None
             self._pending_meta = dict(meta) if isinstance(meta, dict) else {}
 
+    def _update_session_menu(self) -> None:
+        self._update_viewer_overlays()
+        stats = self._diagnostic or self._stats_text
+        if self.has_live_session() and not self._input_allowed and not self._diagnostic:
+            stats = i18n.t("viewer_view_only") + " · " + stats
+        self._stats_action.setText(stats)
+        self._transfer_menu.setTitle(i18n.t("transfer_tasks"))
+        self._monitor_menu.setTitle(i18n.t("viewer_monitors"))
+        self._monitor_menu.clear()
+        self._monitor_menu.setEnabled(self.has_live_session() and len(self._monitors) > 1)
+        for index, monitor in enumerate(self._monitors):
+            action = self._monitor_menu.addAction(i18n.t(
+                "viewer_monitor", index=index + 1, w=monitor["width"], h=monitor["height"],
+            ))
+            action.setCheckable(True)
+            action.setChecked(index == self._requested_monitor)
+            action.triggered.connect(lambda _checked=False, selection=index: self._select_monitor(selection))
+
+    def _transfer_title(self, task: TransferTask) -> str:
+        direction = "↑" if task.upload else "↓"
+        status = i18n.t("transfer_" + task.state)
+        return f"{direction} {task.name} · {status} · {task.percent}%"
+
+    def _update_transfer_menu(self) -> None:
+        self._task_labels.clear()
+        self._transfer_menu.clear()
+        if not self._transfers:
+            self._transfer_menu.addAction(i18n.t("transfer_empty")).setEnabled(False)
+        for task in reversed(self._transfers):
+            menu = self._transfer_menu.addMenu(self._transfer_title(task))
+            self._task_labels[task.file_id] = menu
+            if task.error:
+                menu.addAction(task.error).setEnabled(False)
+            if task.state in {"active", "queued"}:
+                menu.addAction(i18n.t("cancel")).triggered.connect(
+                    lambda _checked=False, item=task: self._cancel_transfer(item)
+                )
+            elif task.state in {"failed", "cancelled", "interrupted"}:
+                retry = menu.addAction(i18n.t("transfer_retry"))
+                retry.setEnabled(self.has_live_session() and FEATURE_FILE_TRANSFER in self._features)
+                retry.triggered.connect(lambda _checked=False, item=task: self._retry_transfer(item))
+            else:
+                menu.addAction(i18n.t("transfer_complete")).setEnabled(False)
+
+    def _update_transfer(self, task: TransferTask, state: str, percent: int, error: str) -> None:
+        if task.state in {"cancelled", "complete", "failed"} or (state == "active" and task.state != "active"):
+            return
+        task.state, task.percent, task.error = state, percent, error
+        label = self._task_labels.get(task.file_id)
+        if label is not None:
+            label.setTitle(self._transfer_title(task))
+
+    def _cancel_transfer(self, task: TransferTask) -> None:
+        task.cancel.set()
+        queued = task.state == "queued"
+        self._update_transfer(task, "cancelled", task.percent, "")
+        if queued:
+            return
+        if task.upload:
+            if not self._file_sending and "file_resume" in self._features:
+                try:
+                    self._send_file_packet(pack_file_message({"op": "cancel", "id": task.file_id}))
+                except (ConnectionError, OSError):
+                    pass
+            return
+        if self._file_assembler is not None:
+            self._file_assembler.discard(task.file_id)
+        if "file_resume" in self._features:
+            try:
+                self._send_file_packet(pack_file_message({"op": "download_cancel", "id": task.file_id}))
+            except (ConnectionError, OSError):
+                pass
+        elif self._conn is not None:
+            self._conn.close()
+        if self._file_browser is not None:
+            self._file_browser.handle_download_error({"error": i18n.t("transfer_cancelled")})
+
+    def _retry_transfer(self, task: TransferTask) -> None:
+        if task.state == "active":
+            return
+        if task.upload:
+            if self._file_sending:
+                return
+            if task.state == "interrupted" and "file_resume" in self._features:
+                task.cancel = threading.Event()
+                task.state, task.error = "active", ""
+                try:
+                    self._send_file_packet(pack_file_message({"op": "upload_resume", "id": task.file_id}))
+                except (ConnectionError, OSError) as exc:
+                    self._update_transfer(task, "interrupted", task.percent, str(exc))
+            elif self.send_local_file(task.path):
+                self._transfers.remove(task)
+        else:
+            try:
+                self._request_download(task.path, task)
+            except (ConnectionError, RuntimeError) as exc:
+                show_warning(self, title=i18n.t("tip"), message=str(exc))
+
+    def _request_download(self, path: str, task: TransferTask | None = None) -> None:
+        if any(item.state == "active" and not item.upload for item in self._transfers):
+            raise RuntimeError(i18n.t("file_transfer_busy"))
+        assembler = self._file_assembler
+        if assembler is None or not self.has_live_session():
+            raise ConnectionError(i18n.t("viewer_disconnected"))
+        if task is None:
+            task = TransferTask(path, Path(path.replace("\\", "/")).name, False)
+            self._transfers.append(task)
+        if task.state == "cancelled":
+            self._transfers.remove(task)
+            task = TransferTask(path, task.name, False)
+            self._transfers.append(task)
+        task.state, task.error = "active", ""
+        file_id = task.file_id if "file_resume" in self._features else ""
+        offset, prefix = assembler.resume_position(file_id)
+        try:
+            self._send_file_packet(pack_download_request(path, file_id=file_id, offset=offset, prefix=prefix))
+        except (ConnectionError, OSError) as exc:
+            self._update_transfer(task, "interrupted", task.percent, str(exc))
+            raise
+
+    def _select_monitor(self, index: int) -> None:
+        conn = self._conn
+        if conn is None or conn.closed or index == self._requested_monitor:
+            return
+        self.flush_remote_input()
+        self._requested_monitor = index
+        try:
+            conn.send_json(MsgType.SESSION, {"op": "monitor", "index": index})
+        except (ConnectionError, OSError):
+            conn.close()
+
     def _present_pending(self) -> None:
         with self._lock:
             jpeg = self._pending_jpeg
@@ -1013,6 +1201,7 @@ class RemoteClientPage(QWidget):
             return
         if image.format() != Format_RGB32:
             image = image.convertToFormat(Format_RGB32)
+        self._displayed_monitor = meta.get("monitor", 0)
         self.canvas.set_image(image)
 
     def _session_loop(self) -> None:
@@ -1024,11 +1213,17 @@ class RemoteClientPage(QWidget):
             except (ConnectionError, OSError, ProtocolError) as exc:
                 log.warning("session error: %s", exc)
                 msg = str(exc) or i18n.t("viewer_disconnected")
+                self._diagnostic = msg
+                self._stats_text = "—"
                 self._bus.session_ended.emit(msg)
             except Exception as exc:
                 log.exception("client crashed")
                 self._bus.session_ended.emit(str(exc))
 
+            conn = self._conn
+            if conn is not None:
+                conn.close()
+                self._conn = None
             if self._stop.is_set() or not self.config.reconnect:
                 break
             self._bus.status.emit(i18n.t("viewer_reconnecting", sec="%.0f" % backoff))
@@ -1038,7 +1233,10 @@ class RemoteClientPage(QWidget):
 
     def _connect_once(self) -> None:
         net = self.config.net
-        conn = connect_to(net.host, net.port, net.connect_timeout_s, net.recv_buffer)
+        try:
+            conn = connect_to(net.host, net.port, net.connect_timeout_s, net.recv_buffer)
+        except OSError as exc:
+            raise ConnectionError(i18n.t("viewer_unreachable", host=net.host, port=net.port)) from exc
         self._conn = conn
         conn.send_json(
             MsgType.HELLO,
@@ -1053,7 +1251,23 @@ class RemoteClientPage(QWidget):
                 },
             },
         )
-        frame = conn.recv_frame()
+        timed_out = threading.Event()
+
+        def expire_handshake() -> None:
+            timed_out.set()
+            conn.close()
+
+        timer = threading.Timer(net.connect_timeout_s, expire_handshake)
+        timer.daemon = True
+        timer.start()
+        try:
+            frame = conn.recv_frame()
+        except (ConnectionError, OSError) as exc:
+            if timed_out.is_set():
+                raise ConnectionError(i18n.t("viewer_handshake_timeout")) from exc
+            raise
+        finally:
+            timer.cancel()
         if frame.type != MsgType.HELLO_ACK:
             raise ProtocolError("expected HELLO_ACK")
         ack = decode_json(frame.payload)
@@ -1061,18 +1275,28 @@ class RemoteClientPage(QWidget):
             reason = str(ack.get("reason") or "auth_failed")
             if reason == "auth_failed":
                 raise ProtocolError(i18n.t("viewer_auth_failed"))
-            raise ProtocolError(reason)
+            raise ProtocolError(i18n.t("session_error_" + reason) if reason in {
+                "version_mismatch", "capture_failed", "busy", "permission_denied",
+            } else reason)
 
         features = ack.get("features") or []
         if not isinstance(features, (list, tuple)):
             features = []
         self._features = set(str(x) for x in features)
+        self._diagnostic = ""
+        self._input_allowed = bool(ack.get("input_allowed", True))
+        self._requested_monitor = self._displayed_monitor = 0
+        self._monitors = [
+            item for item in (ack.get("monitors") or [])
+            if isinstance(item, dict) and "width" in item and "height" in item
+        ] if "session_tools" in self._features else []
         try:
             self.session_ack.emit(ack)
         except RuntimeError:
             pass
         session_stop = threading.Event()
-        self._bus.start_clipboard.emit()
+        if "clipboard" in self._features:
+            self._bus.start_clipboard.emit()
         self._bus.start_file_xfer.emit(list(features))
         self._bus.status.emit("")  # connected: clear title suffix
 
@@ -1083,6 +1307,9 @@ class RemoteClientPage(QWidget):
             daemon=True,
         )
         hb.start()
+        sample_started = time.monotonic()
+        frame_count = stream_bytes = 0
+        rtt = None
         try:
             while not self._stop.is_set() and not session_stop.is_set():
                 try:
@@ -1091,7 +1318,25 @@ class RemoteClientPage(QWidget):
                     break
                 if fr.type == MsgType.FRAME:
                     meta, jpeg = unpack_frame_message(fr.payload)
+                    frame_count += 1
+                    stream_bytes += len(fr.payload)
+                    now = time.monotonic()
+                    elapsed = now - sample_started
+                    if elapsed >= 1.0:
+                        self._stats_text = i18n.t(
+                            "viewer_stats", fps=frame_count / elapsed,
+                            mbps=stream_bytes * 8 / elapsed / 1_000_000,
+                            rtt="—" if rtt is None else f"{rtt:.0f} ms",
+                            q=meta.get("q", "—"), scale=100 * meta.get("scale", 1.0),
+                        )
+                        sample_started = now
+                        frame_count = stream_bytes = 0
                     self._bus.frame_jpeg.emit(jpeg, meta)
+                elif fr.type == MsgType.SESSION:
+                    data = decode_json(fr.payload)
+                    stamp = data.get("stamp")
+                    if data.get("op") == "pong" and isinstance(stamp, (float, int)):
+                        rtt = (time.monotonic() - stamp) * 1000
                 elif fr.type == MsgType.CLIPBOARD:
                     self._bus.clipboard_payload.emit(fr.payload)
                 elif fr.type == MsgType.FILE:
@@ -1101,9 +1346,13 @@ class RemoteClientPage(QWidget):
                 elif fr.type == MsgType.HEARTBEAT:
                     continue
                 elif fr.type == MsgType.BYE:
+                    if decode_json(fr.payload).get("reason") == "capture_failed":
+                        raise ProtocolError(i18n.t("session_error_capture_failed"))
                     break
         finally:
             session_stop.set()
+            self._input_allowed = False
+            self._stats_text = "—"
             self._bus.stop_file_xfer.emit()
             self._bus.stop_clipboard.emit()
             conn.close()
@@ -1131,10 +1380,10 @@ class RemoteClientPage(QWidget):
             self._clip.handle_remote_payload(bytes(payload))
 
     def _on_start_file_xfer(self, features: object) -> None:
-        self._on_stop_file_xfer()
         feat_list = features if isinstance(features, (list, tuple)) else []
         self._features = {str(x) for x in feat_list}
-        self._file_send_stop.clear()
+        if self._file_assembler is not None or FEATURE_FILE_TRANSFER not in self._features:
+            return
         self._file_assembler = FileAssembler(
             on_progress=self._on_file_recv_progress,
             on_complete=self._on_file_recv_complete,
@@ -1145,11 +1394,18 @@ class RemoteClientPage(QWidget):
 
     def _on_stop_file_xfer(self) -> None:
         self._file_send_stop.set()
-        self._file_sending = False
+        resumable = "file_resume" in self._features and not self._stop.is_set()
         self._features = set()
+        keep = set()
+        for task in self._transfers:
+            if task.state in {"active", "queued"}:
+                self._update_transfer(task, "interrupted", task.percent, "")
+            if resumable and not task.upload and task.state == "interrupted":
+                keep.add(task.file_id)
         if self._file_assembler is not None:
-            self._file_assembler.clear()
-            self._file_assembler = None
+            self._file_assembler.clear(keep)
+            if not keep:
+                self._file_assembler = None
         if self._file_browser is not None:
             try:
                 self._file_browser.close()
@@ -1171,11 +1427,55 @@ class RemoteClientPage(QWidget):
         if op in {"list_ok", "list_err"}:
             self._bus.file_list_result.emit(meta)
             return
+        if op in {"upload_position", "upload_done", "upload_error"}:
+            task = next((
+                item for item in self._transfers if item.upload and item.file_id == meta.get("id")
+            ), None)
+            if task is None or task.state != "active":
+                return
+            if op == "upload_done" or meta.get("complete"):
+                self._update_transfer(task, "complete", 100, "")
+            elif op == "upload_error":
+                task.cancel.set()
+                self._update_transfer(task, "failed", task.percent, i18n.t("transfer_integrity_error"))
+            else:
+                conn = self._conn
+                if conn is None or conn.closed or self._file_sending:
+                    self._update_transfer(task, "interrupted", task.percent, "")
+                else:
+                    self._start_upload(task, conn, int(meta.get("offset") or 0), str(meta.get("prefix") or ""))
+            return
         if op == "download_err":
+            for task in self._transfers:
+                if not task.upload and task.state == "active" and task.path == meta.get("path"):
+                    if self._file_assembler is not None:
+                        self._file_assembler.discard(task.file_id)
+                    self._update_transfer(task, "failed", 0, str(meta.get("error") or ""))
             self._bus.file_download_error.emit(meta)
             return
-        if self._file_assembler is not None and op == "chunk":
-            self._file_assembler.handle_payload(raw)
+        if self._file_assembler is None or op not in {"chunk", "cancel"}:
+            return
+        file_id = str(meta.get("id") or "")
+        task = next((
+            item for item in reversed(self._transfers) if not item.upload
+            and (item.file_id == file_id or ("file_resume" not in self._features and item.state == "active"))
+        ), None)
+        if "file_resume" in self._features and task is None:
+            return
+        if task is not None and task.state != "active":
+            return
+        try:
+            completed = self._file_assembler.handle_payload(raw)
+        except (OSError, ValueError) as exc:
+            self._file_assembler.discard(file_id)
+            if task is not None:
+                self._update_transfer(task, "failed", 0, str(exc))
+            return
+        if task is not None:
+            received, _digest = self._file_assembler.resume_position(file_id)
+            total = max(1, int(meta.get("size") or 0))
+            state = "complete" if completed else "active" if received else "failed"
+            self._update_transfer(task, state, 100 if completed else received * 100 // total, "")
 
     def _on_file_list_result(self, meta: object) -> None:
         if self._file_browser is not None and isinstance(meta, dict):
@@ -1217,7 +1517,9 @@ class RemoteClientPage(QWidget):
         def send_packet(packet: bytes) -> None:
             self._send_file_packet(packet)
 
-        browser = RemoteFileBrowser(self, send_packet=send_packet)
+        browser = RemoteFileBrowser(
+            self, send_packet=send_packet, download=self._request_download, upload=self.queue_dropped_files,
+        )
         self._file_browser = browser
 
         def _clear(_result: int = 0) -> None:
@@ -1278,13 +1580,39 @@ class RemoteClientPage(QWidget):
         conn = self._conn
         return conn is not None and not conn.closed
 
+    def can_queue_upload(self) -> bool:
+        return self.has_live_session() and FEATURE_FILE_TRANSFER in self._features
+
+    def queue_dropped_files(self, paths: list[str]) -> bool:
+        conn = self._conn
+        if not paths or conn is None or not self.can_queue_upload():
+            return False
+        added = 0
+        for name in dict.fromkeys(paths):
+            path = Path(name)
+            try:
+                if not path.is_file() or file_size_over_limit(path.stat().st_size):
+                    continue
+            except OSError:
+                continue
+            self._transfers.append(TransferTask(str(path), path.name, True, state="queued"))
+            added += 1
+        if not added:
+            self._bus.file_progress.emit(i18n.t("file_drop_no_files"))
+            return False
+        self._on_upload_finished(conn)
+        return True
+
+    def _on_upload_finished(self, conn: Connection) -> None:
+        if conn is self._conn and self.can_send_file() and not self._stop.is_set():
+            task = next((item for item in self._transfers if item.upload and item.state == "queued"), None)
+            if task is not None:
+                task.state = "active"
+                self._start_upload(task, conn)
+
     def can_send_file(self) -> bool:
         """True when this viewer has a live session that supports FILE transfer."""
-        return (
-            self.has_live_session()
-            and FEATURE_FILE_TRANSFER in self._features
-            and not self._file_sending
-        )
+        return self.can_queue_upload() and not self._file_sending
 
     def send_local_file(self, path: Path | str) -> bool:
         """Send a local file to the remote host. Returns False if rejected."""
@@ -1305,8 +1633,22 @@ class RemoteClientPage(QWidget):
             )
             return False
 
+        conn = self._conn
+        if conn is None or conn.closed:
+            return False
+        task = TransferTask(str(src), src.name, True)
+        self._transfers.append(task)
+        self._start_upload(task, conn)
+        return True
+
+    def _start_upload(
+        self, task: TransferTask, conn: Connection, offset: int = 0, prefix: str = "",
+    ) -> None:
+        src = Path(task.path)
+        verify = "file_resume" in self._features
+        cancel = task.cancel
         self._file_sending = True
-        self._file_send_stop.clear()
+        self._file_send_stop = cancel
         self._update_viewer_overlays()
         self._bus.file_progress.emit(i18n.t("file_sending", name=src.name, pct=0))
 
@@ -1314,29 +1656,39 @@ class RemoteClientPage(QWidget):
             try:
                 send_file(
                     src,
-                    self._send_file_packet,
-                    on_progress=lambda name, done, total: self._bus.file_progress.emit(
-                        i18n.t(
-                            "file_sending",
-                            name=name,
-                            pct=(100 if total <= 0 else min(100, int(done * 100 / total))),
-                        )
+                    conn.send_raw,
+                    on_progress=lambda _name, done, total: self._bus.transfer_update.emit(
+                        task, "active", 100 if total <= 0 else min(100, done * 100 // total), "",
                     ),
-                    should_stop=lambda: self._file_send_stop.is_set() or self._stop.is_set(),
+                    should_stop=lambda: cancel.is_set() or conn.closed or self._stop.is_set(),
+                    file_id=task.file_id,
+                    verify=verify,
+                    offset=offset,
+                    prefix=prefix,
                 )
-                self._bus.file_progress.emit(i18n.t("file_sent", name=src.name))
+                if not verify:
+                    self._bus.transfer_update.emit(task, "complete", 100, "")
+                    self._bus.file_progress.emit(i18n.t("file_sent", name=src.name))
             except InterruptedError:
-                self._bus.file_progress.emit(i18n.t("file_transfer_failed", error="cancelled"))
+                self._bus.transfer_update.emit(task, "interrupted", task.percent, "")
+                if task.state == "cancelled" and not conn.closed:
+                    try:
+                        conn.send_raw(pack_file_message({"op": "cancel", "id": task.file_id}))
+                    except (ConnectionError, OSError):
+                        pass
+            except (ConnectionError, OSError) as exc:
+                state = "interrupted" if conn.closed else "failed"
+                self._bus.transfer_update.emit(task, state, task.percent, str(exc))
             except Exception as exc:
                 log.exception("send file failed")
+                self._bus.transfer_update.emit(task, "failed", task.percent, str(exc))
                 self._bus.file_progress.emit(i18n.t("file_transfer_failed", error=str(exc)))
             finally:
                 self._file_sending = False
-                # Re-enable button on GUI thread via status update path.
-                QTimer.singleShot(0, self._refresh_send_button)
+                self._bus.file_progress.emit("")
+                self._bus.upload_finished.emit(conn)
 
         threading.Thread(target=worker, name="client-file-send", daemon=True).start()
-        return True
 
     def _pick_and_send_file(self) -> None:
         if FEATURE_FILE_TRANSFER not in self._features:
@@ -1350,8 +1702,6 @@ class RemoteClientPage(QWidget):
             return
         self.send_local_file(path)
 
-    def _refresh_send_button(self) -> None:
-        self._update_viewer_overlays()
 
     def _heartbeat_loop(self, conn: Connection, session_stop: threading.Event) -> None:
         interval = self.config.net.heartbeat_interval_s
@@ -1359,9 +1709,13 @@ class RemoteClientPage(QWidget):
         while not session_stop.is_set() and not self._stop.is_set():
             # Only send heartbeat when we have been quiet on TX for a while;
             # frames/input already prove the pipe is alive from host side.
-            if (time.monotonic() - conn.last_tx) >= interval:
+            now = time.monotonic()
+            if "session_tools" in self._features or now - conn.last_tx >= interval:
                 try:
-                    conn.send_heartbeat()
+                    if "session_tools" in self._features:
+                        conn.send_json(MsgType.SESSION, {"op": "ping", "stamp": now})
+                    else:
+                        conn.send_heartbeat()
                 except (ConnectionError, OSError):
                     session_stop.set()
                     conn.close()
@@ -1374,7 +1728,10 @@ class RemoteClientPage(QWidget):
             session_stop.wait(min(1.0, interval))
 
     def _handle_mouse(self, action: str, x: float, y: float, extra: Dict[str, Any]) -> None:
-        if not self._input_armed or self._host_pointer_active:
+        if (
+            not self._input_allowed or not self._input_armed or self._host_pointer_active
+            or self._displayed_monitor != self._requested_monitor
+        ):
             return
         conn = self._conn
         if not conn or conn.closed:
@@ -1384,7 +1741,7 @@ class RemoteClientPage(QWidget):
             if (now - self._last_mouse_move_ts) < self._mouse_move_interval_s:
                 return
             self._last_mouse_move_ts = now
-        payload = {"action": action, "x": x, "y": y}
+        payload = {"action": action, "x": x, "y": y, "monitor": self._displayed_monitor}
         payload.update(extra)
         try:
             conn.send_json(MsgType.MOUSE, payload)
@@ -1392,6 +1749,8 @@ class RemoteClientPage(QWidget):
             self._stop.set()
 
     def _handle_key(self, action: str, key: str) -> None:
+        if not self._input_allowed:
+            return
         if not self._input_armed and action not in ("up", "type"):
             return
         conn = self._conn
@@ -1528,16 +1887,16 @@ class ViewerTabCloseButton(QPushButton):
             cy = self.height() * 0.5
             if self.isDown():
                 painter.setPen(NoPen)
-                painter.setBrush(QColor(CURRENT.danger))
+                painter.setBrush(QColor(themes.CURRENT.danger))
                 painter.drawEllipse(int(round(cx - 7)), int(round(cy - 7)), 14, 14)
-                ink = QColor(255, 255, 255)
+                ink = QColor(themes.contrast_text(themes.CURRENT.danger))
             elif self.underMouse():
                 painter.setPen(NoPen)
-                painter.setBrush(QColor(CURRENT.btn_hover))
+                painter.setBrush(QColor(themes.CURRENT.btn_hover))
                 painter.drawEllipse(int(round(cx - 7)), int(round(cy - 7)), 14, 14)
-                ink = QColor(CURRENT.text)
+                ink = QColor(themes.CURRENT.text)
             else:
-                ink = QColor(CURRENT.muted)
+                ink = QColor(themes.CURRENT.muted)
             pen = QPen(ink)
             pen.setWidthF(1.2)
             pen.setStyle(SolidLine)
@@ -1656,8 +2015,8 @@ class ViewerShell(QMainWindow):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        apply_window_chrome(self, CURRENT)
-        QTimer.singleShot(0, lambda: apply_window_chrome(self, CURRENT))
+        apply_window_chrome(self, themes.CURRENT)
+        QTimer.singleShot(0, lambda: apply_window_chrome(self, themes.CURRENT))
 
     def pages(self) -> list[RemoteClientPage]:
         out: list[RemoteClientPage] = []
@@ -1933,7 +2292,7 @@ class RemoteClient:
         apply_app_icon(app)
         win = RemoteClientWindow(self.config)
         win.show()
-        apply_window_chrome(win, CURRENT)
+        apply_window_chrome(win, themes.CURRENT)
         # PySide2: exec_(); PySide6: exec()
         fn = getattr(app, "exec_", None) or getattr(app, "exec")
         fn()

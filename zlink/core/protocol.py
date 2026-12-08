@@ -24,6 +24,7 @@ class MsgType(IntEnum):
     CLIPBOARD = 9
     FILE = 10
     TERM = 11
+    SESSION = 12
 
 
 class ProtocolError(ValueError):
@@ -81,6 +82,7 @@ def pack_frame_message(
     cursor_x: float | None = None,
     cursor_y: float | None = None,
     host_pointer: bool = False,
+    monitor: int = 0,
 ) -> bytes:
     meta = {
         "w": width,
@@ -88,6 +90,7 @@ def pack_frame_message(
         "seq": seq,
         "q": quality,
         "scale": scale,
+        "monitor": monitor,
     }
     if cursor_x is not None and cursor_y is not None:
         meta["cx"] = round(float(cursor_x), 5)

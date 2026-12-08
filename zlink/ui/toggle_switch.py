@@ -12,7 +12,7 @@ from .qt_bind import (
     QWidget,
     widget_painter,
 )
-from .themes import CURRENT
+from . import themes
 
 
 class ToggleSwitch(QAbstractButton):
@@ -31,10 +31,11 @@ class ToggleSwitch(QAbstractButton):
             checked = self.isChecked()
             # Prefer content-panel border for off-track so it reads on light dialogs
             # and still contrasts on the dark side rail.
-            track = QColor(CURRENT.accent if checked else CURRENT.line)
-            thumb = QColor("#FFFFFF")
+            fill = themes.CURRENT.accent if checked else themes.CURRENT.scroll
+            track = QColor(fill)
+            thumb = QColor(themes.contrast_text(fill))
             if not self.isEnabled():
-                track = QColor(CURRENT.line)
+                track = QColor(themes.CURRENT.line)
                 thumb = QColor("#C8D0D6")
 
             painter.setPen(NoPen)

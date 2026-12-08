@@ -16,8 +16,6 @@ from .qt_bind import (
     CustomContextMenu,
     DialogAccepted,
     Horizontal,
-    HoverEnter,
-    HoverLeave,
     FocusIn,
     LeftButton,
     MouseButtonPress,
@@ -27,6 +25,7 @@ from .qt_bind import (
     Normal,
     Password,
     PointingHandCursor,
+    StrongFocus,
     QAction,
     QApplication,
     QAbstractButton,
@@ -52,6 +51,8 @@ from .qt_bind import (
     Signal,
     WA_DeleteOnClose,
     WA_Hover,
+    WA_TranslucentBackground,
+    WindowStateChange,
     dialog_exec,
     make_dialog_button_box,
     make_alignment,
@@ -62,7 +63,7 @@ from .qt_bind import (
 )
 
 from ..core.config import DEFAULT_PORT, ClientConfig, HostConfig, NetConfig, StreamConfig
-from ..core.protocol import unpack_file_message
+from ..core.protocol import pack_file_message, unpack_file_message
 from ..features.clipboard_sync import ClipboardBridge
 from ..features.autostart import apply as apply_autostart, supports_autostart
 from ..features.devices import Device, DeviceStore, list_local_ipv4, make_verify_code, probe_device
@@ -83,6 +84,7 @@ from .confirm_dialog import (
     HeaderSettingsButton,
     PasswordEyeButton,
     ICON_CLOSE,
+    ICON_CONNECT,
     ICON_MINIMIZE,
     WindowChromeButton,
     ask_confirm,
@@ -95,7 +97,8 @@ from .i18n import i18n
 from .qt_fonts import apply_app_font, ensure_utf8_stdio
 from ..features.terminal_view import DirectTerminalWindow
 from .tray_icon import AppTray
-from .window_chrome import apply_window_chrome, ensure_windows_app_id
+from .window_chrome import RoundedCorners, apply_window_chrome, ensure_windows_app_id
+from .os_icon import DeviceOsIcon
 from .themes import (
     DEFAULT_THEME,
     ThemeColors,
@@ -252,7 +255,6 @@ class DeviceCard(QFrame):
     activated = Signal(str)
     term_activated = Signal(str)
     context_menu = Signal(str, object)
-    hover_changed = Signal(bool)
 
     def __init__(self, device: Device, status_key: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -273,11 +275,10 @@ class DeviceCard(QFrame):
         top = QHBoxLayout()
         self.lbl_status = QLabel()
         self.lbl_status.setObjectName("cardStatus")
-        self.lbl_os = QLabel()
-        self.lbl_os.setObjectName("cardOs")
-        top.addWidget(self.lbl_status, 0)
+        self.lbl_os = DeviceOsIcon()
         top.addWidget(self.lbl_os, 0)
         top.addStretch(1)
+        top.addWidget(self.lbl_status, 0)
 
         self.lbl_name = QLabel()
         self.lbl_name.setObjectName("cardName")
@@ -316,25 +317,12 @@ class DeviceCard(QFrame):
         self.selected.emit(self.device_id)
         self.context_menu.emit(self.device_id, self.mapToGlobal(pos))
 
-    def event(self, event):  # noqa: N802
-        etype = event.type()
-        if qt_enum_eq(etype, HoverEnter):
-            self.hover_changed.emit(True)
-        elif qt_enum_eq(etype, HoverLeave):
-            self.hover_changed.emit(False)
-        return super().event(event)
-
     def bind(self, device: Device, status_key: str) -> None:
+        self.setToolTip(i18n.t("device_card_menu"))
         status_text, status_qss = _status_style(status_key)
         self.lbl_status.setText(status_text)
         self.lbl_status.setStyleSheet(status_qss)
-        os_name = (device.os_name or "").strip()
-        if os_name:
-            self.lbl_os.setText(os_name)
-            self.lbl_os.setVisible(True)
-        else:
-            self.lbl_os.setText(i18n.t("os_unknown"))
-            self.lbl_os.setVisible(True)
+        self.lbl_os.set_system(device.os_name)
         self.lbl_name.setText(device.name)
         self.lbl_host.setText(device.host)
         notes = (device.notes or "").strip()
@@ -502,6 +490,13 @@ class SettingsDialog(QDialog):
         form.addRow(i18n.t("scale"), self.scale)
         form.addRow(i18n.t("probe_interval"), self.probe)
 
+        self.permissions = {}
+        for field in ("allow_input", "allow_clipboard", "allow_files", "allow_terminal"):
+            toggle = ToggleSwitch()
+            toggle.setChecked(getattr(store.settings, field))
+            self.permissions[field] = toggle
+            form.addRow(i18n.t(field), self._settings_toggle_row(toggle))
+
         self.chk_launch_at_login = ToggleSwitch()
         self.chk_launch_at_login.setChecked(bool(store.settings.launch_at_login))
         self.chk_start_minimized = ToggleSwitch()
@@ -509,28 +504,18 @@ class SettingsDialog(QDialog):
         if supports_autostart():
             form.addRow(i18n.t("launch_at_login"), self._settings_toggle_row(self.chk_launch_at_login))
             form.addRow(i18n.t("start_minimized"), self._settings_toggle_row(self.chk_start_minimized))
-            autostart_hint = QLabel(i18n.t("launch_at_login_hint"))
         else:
             self.chk_launch_at_login.setEnabled(False)
             self.chk_start_minimized.setEnabled(False)
             autostart_hint = QLabel(i18n.t("autostart_unsupported"))
-        autostart_hint.setObjectName("pageMuted")
-        autostart_hint.setWordWrap(True)
-        form.addRow(autostart_hint)
-        minimized_hint = QLabel(i18n.t("start_minimized_hint"))
-        minimized_hint.setObjectName("pageMuted")
-        minimized_hint.setWordWrap(True)
-        form.addRow(minimized_hint)
+            autostart_hint.setObjectName("pageMuted")
+            autostart_hint.setWordWrap(True)
+            form.addRow(autostart_hint)
 
         self.btn_hd = QPushButton(i18n.t("hd_preset"))
         self.btn_hd.setObjectName("primary")
         self.btn_hd.clicked.connect(self._apply_hd)
         form.addRow(self.btn_hd)
-
-        hint = QLabel(i18n.t("font_hint"))
-        hint.setObjectName("pageMuted")
-        hint.setWordWrap(True)
-        form.addRow(hint)
 
         buttons = make_dialog_button_box(Save, Cancel)
         buttons.button(Save).setText(i18n.t("save"))
@@ -580,6 +565,8 @@ class SettingsDialog(QDialog):
                 )
                 return
         self.store.settings.launch_at_login = launch_at_login
+        for field, toggle in self.permissions.items():
+            setattr(self.store.settings, field, toggle.isChecked())
         self.store.settings.start_minimized = start_minimized
         self.store.save()
         self.accept()
@@ -590,7 +577,6 @@ class MainWindow(QMainWindow):
     host_crashed = Signal()
     host_clip_wakeup = Signal()
     host_file_wakeup = Signal()
-    file_status = Signal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -607,10 +593,11 @@ class MainWindow(QMainWindow):
         self._host_files: FileAssembler | None = None
         self._host_file_timer: QTimer | None = None
         self._file_sending = False
+        self._download_id = ""
+        self._completed_uploads: dict[str, float] = {}
         self._file_send_stop = threading.Event()
         self._selected_device_id: str | None = None
         self._device_cards: dict[str, DeviceCard] = {}
-        self._card_hover_count = 0
         self._tray: AppTray | None = None
         self._quitting = False
 
@@ -618,7 +605,6 @@ class MainWindow(QMainWindow):
         self.host_crashed.connect(self._on_host_crashed)
         self.host_clip_wakeup.connect(self._drain_host_clipboard_in)
         self.host_file_wakeup.connect(self._drain_host_file_in)
-        self.file_status.connect(self._set_status)
 
         self._build()
         apply_app_icon(self)
@@ -655,6 +641,13 @@ class MainWindow(QMainWindow):
             if self.width() > avail_w - 24 or self.height() > avail_h - 24:
                 self._apply_window_geometry()
 
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if qt_enum_eq(event.type(), WindowStateChange):
+            corners = getattr(self, "_rounded_corners", None)
+            if corners is not None:
+                corners.setEnabled(not (self.isMaximized() or self.isFullScreen()))
+
     def _apply_window_geometry(self) -> None:
         """Size the main window for the current screen; keep it resizable on small displays."""
         avail_w, avail_h = _available_screen_size(self)
@@ -664,21 +657,19 @@ class MainWindow(QMainWindow):
         # Soft floor — never larger than the screen itself.
         self.setMinimumSize(min(640, max_w), min(420, max_h))
 
-        target_w = min(1120, max_w)
-        target_h = min(700, max_h)
-        # On compact screens, use nearly the full available desktop.
-        if avail_w < 1100 or avail_h < 700:
-            target_w = max_w
-            target_h = max_h
-        self.resize(int(target_w), int(target_h))
+        self.resize(min(960, max_w), min(600, max_h))
 
     def _build(self) -> None:
         make_frameless_dialog(self, modal=False, as_window=True)
+        self.setObjectName("mainWindow")
+        self.setAttribute(WA_TranslucentBackground, True)
         self._drag_filter = _WindowDragFilter(self)
         self._apply_window_geometry()
 
         root = QWidget()
         root.setObjectName("root")
+        self._rounded_corners = RoundedCorners(root)
+        root.setGraphicsEffect(self._rounded_corners)
         self.setCentralWidget(root)
         outer = QHBoxLayout(root)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -708,17 +699,11 @@ class MainWindow(QMainWindow):
 
         self.lbl_brand = QLabel()
         self.lbl_brand.setObjectName("brand")
-        self.lbl_brand_tag = QLabel()
-        self.lbl_brand_tag.setObjectName("brandTag")
         # Frameless: drag the window from brand / titles.
         self.lbl_brand.installEventFilter(self._drag_filter)
-        self.lbl_brand_tag.installEventFilter(self._drag_filter)
 
         self.lbl_side_title = QLabel()
         self.lbl_side_title.setObjectName("sectionTitle")
-        self.lbl_side_hint = QLabel()
-        self.lbl_side_hint.setObjectName("sideMuted")
-        self.lbl_side_hint.setWordWrap(True)
         self.lbl_side_title.installEventFilter(self._drag_filter)
 
         card = QFrame()
@@ -771,10 +756,8 @@ class MainWindow(QMainWindow):
         card_l.addWidget(self.lbl_ips)
 
         top_l.addWidget(self.lbl_brand)
-        top_l.addWidget(self.lbl_brand_tag)
         top_l.addSpacing(14)
         top_l.addWidget(self.lbl_side_title)
-        top_l.addWidget(self.lbl_side_hint)
         top_l.addWidget(card)
         top_l.addStretch(1)
         side_scroll.setWidget(side_top)
@@ -875,13 +858,6 @@ class MainWindow(QMainWindow):
 
         header.addWidget(header_right, 1, align_right)
 
-        connect_block = QVBoxLayout()
-        connect_block.setSpacing(6)
-        self.lbl_connect_hint = QLabel()
-        self.lbl_connect_hint.setObjectName("connectHint")
-        self.lbl_connect_hint.setWordWrap(True)
-        connect_block.addWidget(self.lbl_connect_hint)
-
         connect_row = QHBoxLayout()
         connect_row.setSpacing(10)
         self.connect_host = QLineEdit()
@@ -911,16 +887,14 @@ class MainWindow(QMainWindow):
         strip_l.addWidget(self.connect_password, 0)
         strip_l.addWidget(self.btn_connect_password_eye, 0)
 
-        self.btn_connect = QPushButton()
-        self.btn_connect.setObjectName("headerActionPrimary")
-        self.btn_connect.setCursor(PointingHandCursor)
-        self.btn_connect.setFocusPolicy(NoFocus)
-        self.btn_connect.setFlat(True)
+        self.btn_connect = WindowChromeButton(
+            ICON_CONNECT, self, object_name="headerActionPrimary", width=42, height=38,
+        )
+        self.btn_connect.setFocusPolicy(StrongFocus)
         self.btn_connect.clicked.connect(lambda: self._connect_from_bar("desktop"))
         connect_row.addWidget(connect_strip, 0)
         connect_row.addWidget(self.btn_connect, 0)
         connect_row.addStretch(1)
-        connect_block.addLayout(connect_row)
 
         list_card = QFrame()
         list_card.setObjectName("mainCard")
@@ -961,28 +935,14 @@ class MainWindow(QMainWindow):
         list_l.addWidget(self.device_scroll, 1)
         list_l.addWidget(self.empty_host, 1)
 
-        footer = QHBoxLayout()
-        footer.setContentsMargins(0, 0, 0, 0)
-        footer.setSpacing(12)
-        self.status = QLabel()
-        self.status.setObjectName("statusBar")
-        self.lbl_card_hint = QLabel()
-        self.lbl_card_hint.setObjectName("cardHint")
-        self.lbl_card_hint.setWordWrap(False)
-        # Keep the footer height stable: never show/hide this label.
-        self._sync_footer_height()
-        footer.addWidget(self.status, 1)
-        footer.addWidget(self.lbl_card_hint, 0)
-
         main_l.addLayout(header)
-        main_l.addLayout(connect_block)
+        main_l.addLayout(connect_row)
         main_l.addWidget(list_card, 1)
-        main_l.addLayout(footer)
 
         splitter.addWidget(side)
         splitter.addWidget(main)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([320, 800])
+        splitter.setSizes([260, 700])
 
         self._card_selection_filter = _DeviceCardSelectionFilter(self)
         app = QApplication.instance()
@@ -998,7 +958,11 @@ class MainWindow(QMainWindow):
             log.info("system tray unavailable; close button will quit the app")
             return
         try:
-            self._tray = AppTray(self, on_quit=self._quit_from_tray)
+            self._tray = AppTray(
+                self, on_quit=self._quit_from_tray,
+                active_clients=lambda: self._host.active_clients() if self._host else (),
+                disconnect=self._stop_host,
+            )
         except Exception as exc:
             log.warning("failed to create tray icon: %s", exc)
             self._tray = None
@@ -1018,9 +982,8 @@ class MainWindow(QMainWindow):
         if self._tray is not None:
             self._tray.retranslate()
         self.lbl_brand.setText(i18n.t("brand"))
-        self.lbl_brand_tag.setText(i18n.t("brand_tag"))
         self.lbl_side_title.setText(i18n.t("local_control"))
-        self.lbl_side_hint.setText(i18n.t("local_control_hint"))
+        self.lbl_side_title.setToolTip(i18n.t("local_control_hint"))
         self.lbl_code_hint.setText(i18n.t("device_code"))
         self.lbl_verify_title.setText(i18n.t("verify_code"))
         self._sync_show_code_label()
@@ -1039,21 +1002,16 @@ class MainWindow(QMainWindow):
             self._restyle(self.lbl_host_state, "hostOk")
         self.lbl_list_title.setText(i18n.t("device_list"))
         self.btn_settings.setToolTip(i18n.t("settings"))
-        self.lbl_connect_hint.setText(i18n.t("connect_bar_hint"))
         self.connect_host.setPlaceholderText(i18n.t("connect_host_ph"))
         self.connect_password.setPlaceholderText(i18n.t("connect_password_ph"))
-        self.btn_connect.setText(i18n.t("connect_action"))
-        self.btn_connect.setToolTip(i18n.t("connect_bar_hint"))
+        self.btn_connect.setAccessibleName(i18n.t("connect_action"))
+        self.btn_connect.setToolTip(i18n.t("connect_port", port=DEFAULT_PORT))
         eye = getattr(self, "btn_connect_password_eye", None)
         if eye is not None and hasattr(eye, "retranslate"):
             eye.retranslate()
         self.search.setPlaceholderText(i18n.t("search_ph"))
         self._refresh_local()
         self._reload_devices()
-        if not self.status.text():
-            self.status.setText(i18n.t("ready"))
-        self._sync_footer_height()
-        self._update_card_hint()
 
     def _restyle(self, widget: QWidget, object_name: str) -> None:
         """Switch objectName and clear inline styles so theme QSS applies cleanly."""
@@ -1062,9 +1020,6 @@ class MainWindow(QMainWindow):
         widget.style().unpolish(widget)
         widget.style().polish(widget)
         widget.update()
-
-    def _set_status(self, text: str) -> None:
-        self.status.setText(text)
 
     def _format_code(self, code: str) -> str:
         digits = "".join(ch for ch in code if ch.isdigit())
@@ -1103,20 +1058,6 @@ class MainWindow(QMainWindow):
             rows.append(device)
         return rows
 
-    def _sync_footer_height(self) -> None:
-        """Reserve a constant footer band so hover hints don't resize the list."""
-        tip = i18n.t("device_list_sub")
-        metrics = self.lbl_card_hint.fontMetrics()
-        height = max(metrics.height(), metrics.boundingRect(tip).height()) + 4
-        self.status.setFixedHeight(height)
-        self.lbl_card_hint.setFixedHeight(height)
-
-    def _update_card_hint(self) -> None:
-        if self._card_hover_count > 0:
-            self.lbl_card_hint.setText(i18n.t("device_list_sub"))
-        else:
-            self.lbl_card_hint.clear()
-
     def _clear_device_grid(self) -> None:
         while self.device_grid.count():
             item = self.device_grid.takeAt(0)
@@ -1124,8 +1065,6 @@ class MainWindow(QMainWindow):
             if widget is not None:
                 widget.deleteLater()
         self._device_cards.clear()
-        self._card_hover_count = 0
-        self._update_card_hint()
 
     def _reload_devices(self) -> None:
         rows = self._filtered_devices()
@@ -1157,7 +1096,6 @@ class MainWindow(QMainWindow):
             card.activated.connect(self._on_card_activated)
             card.term_activated.connect(self._on_card_term_activated)
             card.context_menu.connect(self._on_card_context_menu)
-            card.hover_changed.connect(self._on_card_hover_changed)
             card.set_selected(device.id == selected)
             self._device_cards[device.id] = card
             self.device_grid.addWidget(card, index // cols, index % cols)
@@ -1168,7 +1106,7 @@ class MainWindow(QMainWindow):
 
     def _device_columns(self) -> int:
         width = max(1, self.device_scroll.viewport().width())
-        return max(1, min(3, width // 200))
+        return max(1, min(3, width // 235))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -1177,13 +1115,6 @@ class MainWindow(QMainWindow):
         cols = self._device_columns()
         if cols != getattr(self, "_laid_cols", None):
             self._reload_devices()
-
-    def _on_card_hover_changed(self, hovering: bool) -> None:
-        if hovering:
-            self._card_hover_count += 1
-        else:
-            self._card_hover_count = max(0, self._card_hover_count - 1)
-        self._update_card_hint()
 
     def _widget_is_device_card(self, widget: QWidget) -> bool:
         w: QWidget | None = widget
@@ -1256,7 +1187,6 @@ class MainWindow(QMainWindow):
             self.store.upsert(dialog.result_device)
             self._selected_device_id = dialog.result_device.id
             self._reload_devices()
-            self._set_status(i18n.t("added", name=dialog.result_device.name))
             self._probe_now()
 
     def _edit_device(self, device_id: str | None = None) -> None:
@@ -1269,7 +1199,6 @@ class MainWindow(QMainWindow):
             self.store.upsert(dialog.result_device)
             self._selected_device_id = dialog.result_device.id
             self._reload_devices()
-            self._set_status(i18n.t("updated", name=dialog.result_device.name))
 
     def _delete_device(self, device_id: str | None = None) -> None:
         device = self.store.get(device_id) if device_id else self._selected_device()
@@ -1290,9 +1219,10 @@ class MainWindow(QMainWindow):
         self._status.pop(device.id, None)
         self._selected_device_id = None
         self._reload_devices()
-        self._set_status(i18n.t("device_deleted"))
 
     def _open_settings(self) -> None:
+        fields = ("allow_input", "allow_clipboard", "allow_files", "allow_terminal")
+        before = tuple(getattr(self.store.settings, field) for field in fields)
         dialog = SettingsDialog(self, self.store)
         if not qt_enum_eq(dialog_exec(dialog), DialogAccepted):
             return
@@ -1300,7 +1230,6 @@ class MainWindow(QMainWindow):
         apply_theme(QApplication.instance(), self.store.settings.theme)
         # Force every themed widget to drop stale inline colors.
         self.retranslate()
-        self._restyle(self.status, "statusBar")
         apply_window_chrome(self, THEME)
         if self._viewer_shell is not None:
             try:
@@ -1312,7 +1241,11 @@ class MainWindow(QMainWindow):
                 apply_window_chrome(term, THEME)
             except RuntimeError:
                 pass
-        self._set_status(i18n.t("settings_saved"))
+        after = tuple(getattr(self.store.settings, field) for field in fields)
+        if self._host is not None and before != after:
+            for field, value in zip(fields, after):
+                setattr(self._host.config, field, value)
+            self._host.disconnect_clients()
 
     def _regen_password(self) -> None:
         if self._host is not None:
@@ -1321,7 +1254,6 @@ class MainWindow(QMainWindow):
         self.store.settings.host_password = make_verify_code()
         self.store.save()
         self._refresh_local()
-        self._set_status(i18n.t("code_updated"))
 
     def _toggle_host(self) -> None:
         if self._host is not None:
@@ -1348,7 +1280,14 @@ class MainWindow(QMainWindow):
             scale=self.store.settings.scale,
         ).clamp()
         net = NetConfig(host=self.store.settings.host_bind, port=DEFAULT_PORT, password=password)
-        host = RemoteHost(HostConfig(net=net, stream=stream, bind_require_password=True))
+        host = RemoteHost(HostConfig(
+            net=net,
+            stream=stream,
+            allow_input=self.store.settings.allow_input,
+            allow_clipboard=self.store.settings.allow_clipboard,
+            allow_files=self.store.settings.allow_files,
+            allow_terminal=self.store.settings.allow_terminal,
+        ))
         # Wake GUI immediately when clipboard / file packets arrive.
         host.clipboard_notify = lambda: self.host_clip_wakeup.emit()
         host.file_notify = lambda: self.host_file_wakeup.emit()
@@ -1369,7 +1308,6 @@ class MainWindow(QMainWindow):
         self._restyle(self.btn_host, "danger")
         self.lbl_host_state.setText(i18n.t("host_on", port=DEFAULT_PORT))
         self._restyle(self.lbl_host_state, "hostOk")
-        self._set_status(i18n.t("host_started", port=DEFAULT_PORT))
 
     def _enqueue_host_clipboard(self, packet: bytes) -> None:
         host = self._host
@@ -1385,16 +1323,21 @@ class MainWindow(QMainWindow):
         if host is None or not host.session_live.is_set():
             raise ConnectionError("no remote session")
         # Blocking put so large transfers don't drop mid-file.
-        host.file_out.put(packet, timeout=60.0)
+        conn = host.desktop_connection
+        if conn is None or conn.closed:
+            raise ConnectionError("no remote session")
+        host.file_out.put((conn, packet), timeout=2.0)
 
     def _start_host_clipboard(self) -> None:
         self._stop_host_clipboard()
         self._host_clip = ClipboardBridge(
             send_packet=self._enqueue_host_clipboard,
-            enabled_check=lambda: self._host is not None and self._host.session_live.is_set(),
+            enabled_check=lambda: (
+                self._host is not None and self._host.config.allow_clipboard
+                and self._host.session_live.is_set()
+            ),
             parent=self,
         )
-        self._host_clip.status.connect(self._set_status)
         self._host_clip.start()
         self._host_clip_timer = QTimer(self)
         self._host_clip_timer.setInterval(100)
@@ -1430,21 +1373,9 @@ class MainWindow(QMainWindow):
 
     def _start_host_files(self) -> None:
         self._stop_host_files()
-        self._file_send_stop.clear()
+        self._file_send_stop = threading.Event()
         self._host_files = FileAssembler(
-            on_progress=lambda name, done, total: self.file_status.emit(
-                i18n.t(
-                    "file_receiving",
-                    name=name,
-                    pct=(100 if total <= 0 else min(100, int(done * 100 / total))),
-                )
-            ),
-            on_complete=lambda path: self.file_status.emit(
-                i18n.t("file_saved_to", path=str(path))
-            ),
-            on_error=lambda err: self.file_status.emit(
-                i18n.t("file_transfer_failed", error=err)
-            ),
+            on_error=lambda error: log.warning("could not receive file: %s", error),
         )
         self._host_file_timer = QTimer(self)
         self._host_file_timer.setInterval(100)
@@ -1453,6 +1384,12 @@ class MainWindow(QMainWindow):
 
     def _on_host_file_tick(self) -> None:
         self._drain_host_file_in()
+        if self._host_files is not None:
+            self._host_files.expire_partials(1800)
+        deadline = time.monotonic() - 1800
+        self._completed_uploads = {
+            key: when for key, when in self._completed_uploads.items() if when >= deadline
+        }
 
     def _drain_host_file_in(self) -> None:
         host = self._host
@@ -1474,11 +1411,38 @@ class MainWindow(QMainWindow):
                 self._handle_remote_list_request(meta)
             elif op == "download":
                 self._handle_remote_download_request(meta)
-            elif op == "chunk":
-                assembler.handle_payload(payload)
+            elif op == "download_cancel":
+                if meta.get("id") == self._download_id:
+                    self._file_send_stop.set()
+            elif op in {"chunk", "cancel", "upload_resume"}:
+                file_id = str(meta.get("id") or "")
+                if op == "upload_resume":
+                    offset, digest = assembler.resume_position(file_id)
+                    self._reply_to_upload({
+                        "op": "upload_position", "id": file_id, "offset": offset,
+                        "prefix": digest, "complete": file_id in self._completed_uploads,
+                    })
+                    continue
+                try:
+                    completed = assembler.handle_payload(payload)
+                except (OSError, ValueError):
+                    assembler.discard(file_id)
+                    completed = None
+                if op == "chunk" and meta.get("verified"):
+                    if completed is not None:
+                        self._completed_uploads[file_id] = time.monotonic()
+                        self._reply_to_upload({"op": "upload_done", "id": file_id})
+                    elif not assembler.has_partial(file_id):
+                        self._reply_to_upload({"op": "upload_error", "id": file_id})
             else:
                 # Ignore control replies that shouldn't arrive on the host.
                 log.debug("ignore file op on host: %s", op)
+
+    def _reply_to_upload(self, meta: dict) -> None:
+        try:
+            self._enqueue_host_file(pack_file_message(meta))
+        except (ConnectionError, OSError, queue.Full):
+            pass
 
     def _handle_remote_list_request(self, meta: dict) -> None:
         path = str(meta.get("path") or "")
@@ -1510,7 +1474,11 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             return
-        src = resolve_browse_path(path)
+        try:
+            src = resolve_browse_path(path)
+        except (OSError, ValueError) as exc:
+            self._enqueue_host_file(pack_download_error(path, str(exc)))
+            return
         if not src.is_file():
             try:
                 self._enqueue_host_file(
@@ -1528,40 +1496,57 @@ class MainWindow(QMainWindow):
                 pass
             return
 
+        host = self._host
+        conn = host.desktop_connection if host else None
+        if conn is None:
+            return
+        cancel = threading.Event()
+        self._file_send_stop = cancel
+        file_id = str(meta.get("id") or "")
+        self._download_id = file_id
         self._file_sending = True
-        self._file_send_stop.clear()
-        self._set_status(i18n.t("file_sending", name=src.name, pct=0))
+
+        def should_stop() -> bool:
+            return cancel.is_set() or conn.closed or host.desktop_connection is not conn
+
+        def send_packet(packet: bytes) -> None:
+            while not should_stop():
+                try:
+                    host.file_out.put((conn, packet), timeout=0.2)
+                    return
+                except queue.Full:
+                    continue
+            raise InterruptedError("file transfer cancelled")
 
         def worker() -> None:
             try:
                 send_file(
                     src,
-                    self._enqueue_host_file,
-                    on_progress=lambda name, done, total: self.file_status.emit(
-                        i18n.t(
-                            "file_sending",
-                            name=name,
-                            pct=(100 if total <= 0 else min(100, int(done * 100 / total))),
-                        )
-                    ),
-                    should_stop=lambda: self._file_send_stop.is_set(),
+                    send_packet,
+                    file_id=file_id,
+                    offset=int(meta.get("offset") or 0),
+                    prefix=str(meta.get("prefix") or ""),
+                    verify=bool(file_id),
+                    should_stop=should_stop,
                 )
-                self.file_status.emit(i18n.t("file_sent", name=src.name))
             except InterruptedError:
-                self.file_status.emit(i18n.t("file_transfer_failed", error="cancelled"))
+                log.debug("remote download cancelled")
             except Exception as exc:
                 log.exception("remote download failed")
                 try:
-                    self._enqueue_host_file(pack_download_error(path, str(exc)))
+                    send_packet(pack_download_error(path, str(exc)))
                 except Exception:
                     pass
-                self.file_status.emit(i18n.t("file_transfer_failed", error=str(exc)))
             finally:
-                self._file_sending = False
+                if self._file_send_stop is cancel:
+                    self._file_sending = False
+                    self._download_id = ""
+        self._completed_uploads: dict[str, float] = {}
 
         threading.Thread(target=worker, name="host-remote-download", daemon=True).start()
 
     def _stop_host_files(self) -> None:
+        self._completed_uploads.clear()
         self._file_send_stop.set()
         self._file_sending = False
         if self._host_file_timer is not None:
@@ -1583,7 +1568,6 @@ class MainWindow(QMainWindow):
         self._restyle(self.btn_host, "primary")
         self.lbl_host_state.setText(i18n.t("host_off"))
         self._restyle(self.lbl_host_state, "hostWarn")
-        self._set_status(i18n.t("host_stopped"))
 
     def _on_host_crashed(self) -> None:
         self._stop_host_clipboard()
@@ -1728,7 +1712,7 @@ class MainWindow(QMainWindow):
             self._viewer_shell = None
             return None
 
-    def _focus_viewer(self, page: RemoteClientPage, title: str) -> None:
+    def _focus_viewer(self, page: RemoteClientPage) -> None:
         shell = self._viewer_shell
         if shell is None:
             return
@@ -1739,7 +1723,6 @@ class MainWindow(QMainWindow):
                 app.setActiveWindow(shell)
         except RuntimeError:
             return
-        self._set_status(i18n.t("viewer_focus_existing", title=title))
 
     def _launch_client(
         self,
@@ -1753,7 +1736,7 @@ class MainWindow(QMainWindow):
         existing = self._find_viewer(host, port, device_id)
         if existing is not None:
             existing.set_display_name(title)
-            self._focus_viewer(existing, title)
+            self._focus_viewer(existing)
             if device_id:
                 self.store.touch_connected(device_id)
                 self._reload_devices()
@@ -1783,7 +1766,6 @@ class MainWindow(QMainWindow):
         if device_id:
             self.store.touch_connected(device_id)
             self._reload_devices()
-        self._set_status(i18n.t("connecting", title=title, host=host, port=port))
 
     def _find_terminal(
         self,
@@ -1808,7 +1790,7 @@ class MainWindow(QMainWindow):
                 return win
         return None
 
-    def _focus_terminal(self, win: DirectTerminalWindow, title: str) -> None:
+    def _focus_terminal(self, win: DirectTerminalWindow) -> None:
         try:
             if win.isMinimized():
                 win.showNormal()
@@ -1820,7 +1802,6 @@ class MainWindow(QMainWindow):
                 app.setActiveWindow(win)
         except RuntimeError:
             return
-        self._set_status(i18n.t("terminal_focus_existing", title=title))
 
     def _launch_terminal(
         self,
@@ -1834,7 +1815,7 @@ class MainWindow(QMainWindow):
         existing = self._find_terminal(host, port, device_id)
         if existing is not None:
             existing.set_display_name(title)
-            self._focus_terminal(existing, title)
+            self._focus_terminal(existing)
             if device_id:
                 self.store.touch_connected(device_id)
                 self._reload_devices()
@@ -1872,7 +1853,6 @@ class MainWindow(QMainWindow):
         if device_id:
             self.store.touch_connected(device_id)
             self._reload_devices()
-        self._set_status(i18n.t("terminal_connecting_host", title=title, host=host, port=port))
 
     def _probe_now(self) -> None:
         threading.Thread(target=self._probe_devices, name="probe-now", daemon=True).start()
@@ -1901,8 +1881,6 @@ class MainWindow(QMainWindow):
     def _apply_probe(self, results: dict) -> None:
         self._status.update(results)
         self._reload_devices()
-        online_n = sum(1 for v in results.values() if v == "online")
-        self._set_status(i18n.t("status_updated", online=online_n, total=len(results)))
 
     def _quit_from_tray(self) -> None:
         self._quitting = True

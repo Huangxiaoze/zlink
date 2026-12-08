@@ -28,6 +28,8 @@ class AppTray:
         self,
         window: QMainWindow,
         on_quit: Callable[[], None],
+        active_clients: Callable[[], tuple],
+        disconnect: Callable[[], None],
     ) -> None:
         self._window = window
         self._on_quit = on_quit
@@ -36,6 +38,13 @@ class AppTray:
         icon = load_app_icon()
         self._tray = QSystemTrayIcon(icon, window)
         self._menu = QMenu(window)
+        self._active_clients = active_clients
+        self._session_status = self._menu.addAction("")
+        self._session_status.setEnabled(False)
+        self._disconnect = self._menu.addAction(i18n.t("tray_disconnect"))
+        self._disconnect.triggered.connect(disconnect)
+        self._menu.aboutToShow.connect(self._update_sessions)
+        self._menu.addSeparator()
         self._act_show = QAction(i18n.t("tray_show"), self._menu)
         self._act_quit = QAction(i18n.t("tray_quit"), self._menu)
         self._act_show.triggered.connect(self.show_window)
@@ -65,6 +74,13 @@ class AppTray:
         self._act_show.setText(i18n.t("tray_show"))
         self._act_quit.setText(i18n.t("tray_quit"))
         self._tray.setToolTip(i18n.t("tray_tooltip"))
+
+    def _update_sessions(self) -> None:
+        clients = self._active_clients()
+        peers = ", ".join(str(addr[0]) for addr, _role in clients)
+        self._session_status.setText(i18n.t("tray_sessions", count=len(clients), peers=peers or "—"))
+        self._disconnect.setText(i18n.t("tray_disconnect"))
+        self._disconnect.setEnabled(bool(clients))
 
     def show_window(self) -> None:
         win = self._window

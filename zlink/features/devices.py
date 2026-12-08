@@ -141,6 +141,10 @@ class Device:
 
 @dataclass
 class AppSettings:
+    allow_input: bool = True
+    allow_clipboard: bool = True
+    allow_files: bool = True
+    allow_terminal: bool = True
     host_bind: str = "0.0.0.0"
     host_port: int = DEFAULT_PORT
     host_password: str = ""
@@ -201,6 +205,10 @@ class DeviceStore:
             scale = 1.0
             version = 3
         self.settings = AppSettings(
+            allow_input=settings.get("allow_input", True) is True,
+            allow_clipboard=settings.get("allow_clipboard", True) is True,
+            allow_files=settings.get("allow_files", True) is True,
+            allow_terminal=settings.get("allow_terminal", True) is True,
             host_bind=str(settings.get("host_bind", "0.0.0.0")),
             host_port=DEFAULT_PORT,
             host_password=str(settings.get("host_password", "")),

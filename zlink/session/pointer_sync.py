@@ -34,6 +34,10 @@ class PointerAuthority:
             if time.monotonic() - self._last_remote_ts > self._remote_grace_s:
                 self._host_active = True
 
+    def reset(self) -> None:
+        with self._lock:
+            self._host_active = False
+
     def snapshot(self) -> tuple[float, float, bool]:
         with self._lock:
             return self._norm_x, self._norm_y, self._host_active

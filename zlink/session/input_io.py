@@ -104,7 +104,9 @@ class InputInjector:
         self.screen_w = max(1, width)
         self.screen_h = max(1, height)
 
-    def handle_mouse(self, msg: dict[str, Any]) -> None:
+    def handle_mouse(
+        self, msg: dict[str, Any], *, bounds: tuple[int, int, int, int] | None = None,
+    ) -> None:
         action = msg.get("action")
         if action == "flush":
             self.release_all_buttons()
@@ -113,8 +115,9 @@ class InputInjector:
             self._pointer.note_remote_inject()
         x = float(msg.get("x", 0.0))
         y = float(msg.get("y", 0.0))
-        abs_x = int(max(0.0, min(1.0, x)) * (self.screen_w - 1))
-        abs_y = int(max(0.0, min(1.0, y)) * (self.screen_h - 1))
+        left, top, width, height = bounds or (0, 0, self.screen_w, self.screen_h)
+        abs_x = left + int(max(0.0, min(1.0, x)) * (width - 1))
+        abs_y = top + int(max(0.0, min(1.0, y)) * (height - 1))
 
         try:
             if action in {"move", "down", "up", "click", "drag"}:

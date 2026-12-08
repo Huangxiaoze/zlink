@@ -7,12 +7,51 @@ import sys
 from typing import Any, Optional
 
 from .app_icon import apply_app_icon
-from .qt_bind import QEvent, QObject, qt_enum_eq
-from .themes import CURRENT, ThemeColors
+from .qt_bind import (
+    Antialiasing, DestinationIn, NoPen, QColor, QEvent, QGraphicsEffect,
+    QObject, QPixmap, QRectF, qt_enum_eq, widget_painter,
+)
+from . import themes
+from .themes import ThemeColors
 
 
 _APP_ID = "ZLink.RemoteDesktop.App"
 _Show = getattr(QEvent, "Show", None) or getattr(getattr(QEvent, "Type", None), "Show", None)
+
+
+class RoundedCorners(QGraphicsEffect):
+    """Apply a soft alpha edge to the window contents, including child widgets."""
+
+    def __init__(self, parent: QObject) -> None:
+        super().__init__(parent)
+        self._mask = QPixmap()
+
+    def draw(self, painter) -> None:
+        source = self.sourcePixmap()
+        if source.isNull():
+            return
+
+        dpr = source.devicePixelRatio()
+        transparent = QColor(0, 0, 0, 0)
+        if self._mask.size() != source.size() or self._mask.devicePixelRatio() != dpr:
+            self._mask = QPixmap(source.size())
+            self._mask.setDevicePixelRatio(dpr)
+            self._mask.fill(transparent)
+            with widget_painter(self._mask) as mask_painter:
+                mask_painter.setRenderHint(Antialiasing, True)
+                mask_painter.setPen(NoPen)
+                mask_painter.setBrush(QColor(255, 255, 255))
+                bounds = QRectF(0, 0, source.width() / dpr, source.height() / dpr)
+                mask_painter.drawRoundedRect(bounds, 14, 14)
+
+        result = QPixmap(source.size())
+        result.setDevicePixelRatio(dpr)
+        result.fill(transparent)
+        with widget_painter(result) as clip_painter:
+            clip_painter.drawPixmap(0, 0, source)
+            clip_painter.setCompositionMode(DestinationIn)
+            clip_painter.drawPixmap(0, 0, self._mask)
+        painter.drawPixmap(0, 0, result)
 
 
 class _ChromeEventFilter(QObject):
@@ -21,7 +60,7 @@ class _ChromeEventFilter(QObject):
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         try:
             if _Show is not None and qt_enum_eq(event.type(), _Show):
-                apply_window_chrome(obj, CURRENT)
+                apply_window_chrome(obj, themes.CURRENT)
         except Exception:
             pass
         return False
@@ -105,6 +144,6 @@ def bind_themed_chrome(window: Any) -> None:
     # Apply immediately if the native handle already exists.
     try:
         if int(window.winId()) != 0:
-            apply_window_chrome(window, CURRENT)
+            apply_window_chrome(window, themes.CURRENT)
     except Exception:
         pass

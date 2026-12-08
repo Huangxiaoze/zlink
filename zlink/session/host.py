@@ -29,6 +29,9 @@ class RemoteHost:
         self._capturer = ScreenCapturer(self.stream)
         self._session_lock = threading.Lock()
         self.session_live = threading.Event()
+        self.desktop_connection: Connection | None = None
+        self._connections_lock = threading.Lock()
+        self._connections: dict[Connection, tuple] = {}
         self._os_label = _HOST_OS
         # GUI/main-thread clipboard bridge exchanges packed CLIPBOARD payloads here.
         self.clipboard_out: queue.Queue = queue.Queue(maxsize=128)
@@ -49,7 +52,18 @@ class RemoteHost:
     def stop(self) -> None:
         self._stop.set()
         self.session_live.clear()
+        self.disconnect_clients()
         self._capturer.stop()
+
+    def active_clients(self) -> tuple:
+        with self._connections_lock:
+            return tuple(self._connections.values())
+
+    def disconnect_clients(self) -> None:
+        with self._connections_lock:
+            connections = tuple(self._connections)
+        for conn in connections:
+            conn.close()
 
     def run(self) -> None:
         if self.config.bind_require_password and self.config.net.host in {"0.0.0.0", "::"}:
@@ -108,8 +122,27 @@ class RemoteHost:
             return
 
         role = str(hello.get("role") or "client")
-        if role == "terminal":
-            self._handle_terminal_client(conn, addr)
+        with self._connections_lock:
+            if self._stop.is_set():
+                conn.close()
+                return
+            self._connections[conn] = (addr, role)
+        try:
+            if role == "terminal":
+                if self.config.allow_terminal:
+                    self._handle_terminal_client(conn, addr)
+                else:
+                    self._hello_ack(conn, {"ok": False, "reason": "permission_denied"})
+                return
+            self._start_desktop(conn, addr, hello)
+        finally:
+            conn.close()
+            with self._connections_lock:
+                self._connections.pop(conn, None)
+
+    def _start_desktop(self, conn: Connection, addr: tuple, hello: dict) -> None:
+        if not self._capturer.src_width or self._capturer.failed:
+            self._hello_ack(conn, {"ok": False, "reason": "capture_failed"})
             return
 
         # Desktop session remains exclusive.
@@ -222,16 +255,28 @@ class RemoteHost:
                     "screen_w": self._capturer.src_width,
                     "screen_h": self._capturer.src_height,
                     "version": PROTOCOL_VERSION,
-                    "features": ["clipboard", "file_transfer", FEATURE_TERMINAL],
+                    "features": [
+                        feature for allowed, feature in (
+                            (self.config.allow_clipboard and self.clipboard_notify is not None, "clipboard"),
+                            (self.config.allow_files and self.file_notify is not None, "file_transfer"),
+                            (self.config.allow_terminal, FEATURE_TERMINAL),
+                        ) if allowed
+                    ] + ["session_tools"] + (
+                        ["file_resume"] if self.config.allow_files and self.file_notify is not None else []
+                    ),
+                    "input_allowed": self.config.allow_input,
+                    "monitors": self._capturer.monitors,
                 },
             )
 
+            self.desktop_connection = conn
             self.session_live.set()
-            injector = InputInjector(
-                self._capturer.src_width,
-                self._capturer.src_height,
-                pointer=self._pointer,
-            )
+            if self.config.allow_input:
+                injector = InputInjector(
+                    self._capturer.src_width,
+                    self._capturer.src_height,
+                    pointer=self._pointer,
+                )
             try:
                 from pynput import mouse as pynput_mouse
 
@@ -240,15 +285,19 @@ class RemoteHost:
                 def _on_local_pointer_move(x: float, y: float) -> None:
                     if injector is None:
                         return
-                    ptr.note_local_move(
-                        int(x),
-                        int(y),
-                        injector.screen_w,
-                        injector.screen_h,
-                    )
+                    monitor = self._capturer.monitor(self._capturer.selected_monitor)
+                    if monitor is None:
+                        return
+                    local_x = int(x) - monitor["left"]
+                    local_y = int(y) - monitor["top"]
+                    if 0 <= local_x < monitor["width"] and 0 <= local_y < monitor["height"]:
+                        ptr.note_local_move(local_x, local_y, monitor["width"], monitor["height"])
+                    else:
+                        ptr.reset()
 
-                mouse_listener = pynput_mouse.Listener(on_move=_on_local_pointer_move)
-                mouse_listener.start()
+                if injector is not None:
+                    mouse_listener = pynput_mouse.Listener(on_move=_on_local_pointer_move)
+                    mouse_listener.start()
             except Exception:
                 log.warning("local pointer listener unavailable", exc_info=True)
                 mouse_listener = None
@@ -274,6 +323,7 @@ class RemoteHost:
         finally:
             session_stop.set()
             self.session_live.clear()
+            self.desktop_connection = None
             if mouse_listener is not None:
                 try:
                     mouse_listener.stop()
@@ -294,6 +344,8 @@ class RemoteHost:
                 sender.join(timeout=2.0)
             if watchdog:
                 watchdog.join(timeout=2.0)
+            self._pointer.reset()
+            self._capturer.select_monitor(0)
             self._session_lock.release()
             log.info("desktop client disconnected %s", addr)
 
@@ -323,12 +375,18 @@ class RemoteHost:
         out_q: queue.Queue,
     ) -> bool:
         """Send pending reliable packets. False if connection died."""
-        while not session_stop.is_set():
+        for _ in range(4):
+            if session_stop.is_set():
+                break
             try:
                 packet = out_q.get_nowait()
             except queue.Empty:
                 return True
             try:
+                if out_q is self.file_out:
+                    owner, packet = packet
+                    if owner is not conn:
+                        continue
                 conn.send_raw(packet)
             except (ConnectionError, OSError):
                 return False
@@ -384,10 +442,10 @@ class RemoteHost:
         send_failures = 0
         ok_streak = 0
         while not session_stop.is_set() and not self._stop.is_set():
-            if not self._flush_reliable_out(conn, session_stop, self.clipboard_out):
+            if self.config.allow_clipboard and not self._flush_reliable_out(conn, session_stop, self.clipboard_out):
                 session_stop.set()
                 break
-            if not self._flush_reliable_out(conn, session_stop, self.file_out):
+            if self.config.allow_files and not self._flush_reliable_out(conn, session_stop, self.file_out):
                 session_stop.set()
                 break
             if not self._flush_reliable_out(conn, session_stop, self.term_out):
@@ -402,6 +460,10 @@ class RemoteHost:
                     session_stop.set()
                     break
 
+            if self._capturer.failed:
+                conn.send_json(MsgType.BYE, {"reason": "capture_failed"})
+                session_stop.set()
+                break
             frame = self._capturer.pop_latest()
             if frame is None:
                 session_stop.wait(0.002)
@@ -416,7 +478,8 @@ class RemoteHost:
                 scale=frame.scale,
                 cursor_x=cx,
                 cursor_y=cy,
-                host_pointer=host_ptr,
+                host_pointer=host_ptr and frame.monitor == self._capturer.selected_monitor,
+                monitor=frame.monitor,
             )
             if not conn.try_send_raw(packet):
                 send_failures += 1
@@ -477,7 +540,7 @@ class RemoteHost:
     def _recv_loop(
         self,
         conn: Connection,
-        injector: InputInjector,
+        injector: InputInjector | None,
         session_stop: threading.Event,
     ) -> None:
         while not session_stop.is_set() and not self._stop.is_set():
@@ -486,17 +549,32 @@ class RemoteHost:
             except ConnectionError:
                 session_stop.set()
                 break
-            if frame.type == MsgType.MOUSE:
-                injector.handle_mouse(decode_json(frame.payload))
-            elif frame.type == MsgType.KEY:
+            if frame.type == MsgType.MOUSE and self.config.allow_input and injector is not None:
+                data = decode_json(frame.payload)
+                monitor = self._capturer.monitor(data.get("monitor", 0))
+                if monitor is not None:
+                    injector.handle_mouse(
+                        data, bounds=(monitor["left"], monitor["top"], monitor["width"], monitor["height"]),
+                    )
+            elif frame.type == MsgType.KEY and self.config.allow_input and injector is not None:
                 injector.handle_key(decode_json(frame.payload))
             elif frame.type == MsgType.BYE:
-                injector.release_all()
+                if injector is not None:
+                    injector.release_all()
                 session_stop.set()
                 break
+            elif frame.type == MsgType.SESSION:
+                data = decode_json(frame.payload)
+                if data.get("op") == "ping":
+                    conn.send_json(MsgType.SESSION, {"op": "pong", "stamp": data.get("stamp")})
+                elif data.get("op") == "monitor":
+                    if injector is not None:
+                        injector.release_all()
+                    self._pointer.reset()
+                    self._capturer.select_monitor(data.get("index"))
             elif frame.type == MsgType.QUALITY:
                 self._apply_quality(decode_json(frame.payload))
-            elif frame.type == MsgType.CLIPBOARD:
+            elif frame.type == MsgType.CLIPBOARD and self.config.allow_clipboard:
                 try:
                     self.clipboard_in.put_nowait(frame.payload)
                 except queue.Full:
@@ -513,19 +591,20 @@ class RemoteHost:
                         log.exception("clipboard_notify failed")
                     if not self.clipboard_applied.wait(timeout=1.0):
                         log.warning("clipboard apply timeout")
-            elif frame.type == MsgType.FILE:
-                try:
-                    self.file_in.put_nowait(frame.payload)
-                except queue.Full:
-                    log.warning("file_in full, drop packet")
-                    continue
+            elif frame.type == MsgType.FILE and self.config.allow_files and self.file_notify is not None:
+                while not session_stop.is_set() and not self._stop.is_set():
+                    try:
+                        self.file_in.put(frame.payload, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
                 notify = self.file_notify
                 if notify is not None:
                     try:
                         notify()
                     except Exception:
                         log.exception("file_notify failed")
-            elif frame.type == MsgType.TERM:
+            elif frame.type == MsgType.TERM and self.config.allow_terminal:
                 term = self._term
                 if term is not None:
                     try:

@@ -9,16 +9,19 @@ from typing import Any, Callable, List, Optional
 from ..ui.confirm_dialog import DialogDragBar, make_frameless_dialog
 from ..ui.i18n import i18n
 from ..ui.qt_bind import (
+    CopyAction,
     Fixed,
     NoEditTriggers,
     NoFocus,
     PointingHandCursor,
     QColor,
     QDialog,
+    QDrag,
     QFont,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMimeData,
     QPainter,
     QPushButton,
     QStyledItemDelegate,
@@ -35,7 +38,7 @@ from ..ui.qt_bind import (
     WA_StyledBackground,
     qt_enum_int,
 )
-from ..ui.themes import CURRENT
+from ..ui import themes
 from .file_transfer import (
     file_size_over_limit,
     pack_download_request,
@@ -124,35 +127,35 @@ class RemoteFileItemDelegate(QStyledItemDelegate):
         painter.save()
         try:
             painter.setClipRect(rect)
-            painter.fillRect(rect, QColor(CURRENT.input_bg))
+            painter.fillRect(rect, QColor(themes.CURRENT.input_bg))
             if (int(index.row()) % 2) == 1 and not selected:
-                alt = QColor(CURRENT.text)
+                alt = QColor(themes.CURRENT.text)
                 alt.setAlpha(12)
                 painter.fillRect(rect, alt)
             if selected:
-                painter.fillRect(rect, QColor(CURRENT.card_selected))
+                painter.fillRect(rect, QColor(themes.CURRENT.card_selected))
 
             if col == 0:
-                color = QColor(CURRENT.accent if is_dir else CURRENT.text)
+                color = QColor(themes.CURRENT.accent if is_dir else themes.CURRENT.text)
                 label = ("▸  %s" % text) if is_dir else ("    %s" % text)
                 font = QFont(option.font)
                 if is_dir:
                     font.setBold(True)
                 align = _ALIGN_LEFT_VCENTER
             elif col == 1:
-                color = QColor(CURRENT.accent if is_dir else CURRENT.muted)
+                color = QColor(themes.CURRENT.accent if is_dir else themes.CURRENT.muted)
                 label = text
                 font = QFont(option.font)
                 if is_dir:
                     font.setBold(True)
                 align = _ALIGN_LEFT_VCENTER
             elif col == 2:
-                color = QColor(CURRENT.muted)
+                color = QColor(themes.CURRENT.muted)
                 label = text
                 font = QFont(option.font)
                 align = _ALIGN_RIGHT_VCENTER
             else:
-                color = QColor(CURRENT.muted)
+                color = QColor(themes.CURRENT.muted)
                 label = text
                 font = QFont(option.font)
                 align = _ALIGN_LEFT_VCENTER
@@ -164,6 +167,100 @@ class RemoteFileItemDelegate(QStyledItemDelegate):
             painter.restore()
 
 
+def local_drop_paths(event) -> list[str]:
+    return [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+
+
+def accepts_file_copy(event) -> bool:
+    return bool(qt_enum_int(event.possibleActions()) & qt_enum_int(CopyAction))
+
+
+def accept_file_copy(event) -> None:
+    event.setDropAction(CopyAction)
+    event.accept()
+
+
+_REMOTE_FILE_MIME = "application/x-zlink-remote-file"
+
+
+class RemoteFileTable(QTableWidget):
+    def __init__(self, browser: "RemoteFileBrowser") -> None:
+        super().__init__(0, 4)
+        self._browser = browser
+        self.setDragEnabled(True)
+        self.setAcceptDrops(browser.upload is not None)
+        self.viewport().setAcceptDrops(browser.upload is not None)
+        self.setDropIndicatorShown(False)
+        self.dragged_entry: dict[str, Any] | None = None
+
+    def startDrag(self, _supported_actions) -> None:  # noqa: N802
+        entry = self._browser._selected_entry()
+        if self._browser._busy or not entry or entry.get("is_dir"):
+            return
+        self.dragged_entry = dict(entry)
+        mime = QMimeData()
+        mime.setData(_REMOTE_FILE_MIME, b"1")
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        try:
+            (getattr(drag, "exec", None) or drag.exec_)(CopyAction)
+        finally:
+            self.dragged_entry = None
+            drag.deleteLater()
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._browser.upload and accepts_file_copy(event) and local_drop_paths(event):
+            accept_file_copy(event)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        upload = self._browser.upload
+        if upload and accepts_file_copy(event) and upload(local_drop_paths(event)):
+            accept_file_copy(event)
+        else:
+            event.ignore()
+
+
+class LocalDownloadDropTarget(QLabel):
+    def __init__(self, browser: "RemoteFileBrowser") -> None:
+        super().__init__(i18n.t("remote_files_drop_local"), browser)
+        self._browser = browser
+        self.setAcceptDrops(True)
+        self.setObjectName("remoteDownloadDropTarget")
+        self.setMargin(10)
+        self.setWordWrap(True)
+
+
+    def _entry(self, event) -> dict[str, Any] | None:
+        table = self._browser.table
+        if (
+            event.source() is table and not self._browser._busy
+            and accepts_file_copy(event) and event.mimeData().hasFormat(_REMOTE_FILE_MIME)
+        ):
+            return table.dragged_entry
+        return None
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._entry(event):
+            accept_file_copy(event)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        entry = self._entry(event)
+        if entry is not None and self._browser._start_download(entry):
+            accept_file_copy(event)
+        else:
+            event.ignore()
+
+
 class RemoteFileBrowser(QDialog):
     """Browse the controlled PC and download selected files."""
 
@@ -171,6 +268,8 @@ class RemoteFileBrowser(QDialog):
         self,
         parent: Optional[QWidget],
         send_packet: Callable[[bytes], None],
+        download: Callable[[str], None] | None = None,
+        upload: Callable[[list[str]], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("confirmDialog")
@@ -180,6 +279,8 @@ class RemoteFileBrowser(QDialog):
         self.resize(760, 520)
 
         self._send_packet = send_packet
+        self.upload = upload
+        self._download = download or (lambda path: send_packet(pack_download_request(path)))
         self._current_path = ""
         self._busy = False
         self._entries: List[dict[str, Any]] = []
@@ -223,7 +324,9 @@ class RemoteFileBrowser(QDialog):
         nav.addWidget(self.edit_path, 1)
         body_l.addLayout(nav)
 
-        self.table = QTableWidget(0, 4)
+        self.table = RemoteFileTable(self)
+        if upload is not None:
+            self.table.setToolTip(i18n.t("remote_files_drop_remote"))
         self.table.setObjectName("remoteFileTable")
         self.table.setHorizontalHeaderLabels(
             [
@@ -258,6 +361,7 @@ class RemoteFileBrowser(QDialog):
         self._item_delegate = RemoteFileItemDelegate(self.table)
         self.table.setItemDelegate(self._item_delegate)
         body_l.addWidget(self.table, 1)
+        body_l.addWidget(LocalDownloadDropTarget(self))
 
         foot = QHBoxLayout()
         self.lbl_status = QLabel("")
@@ -411,27 +515,29 @@ class RemoteFileBrowser(QDialog):
             name = PurePosixPath(text).name
         return name or fallback
 
-    def _start_download(self, entry: dict[str, Any]) -> None:
+    def _start_download(self, entry: dict[str, Any]) -> bool:
         path = str(entry.get("path") or "")
         name = str(entry.get("name") or self._remote_name(path) or "file.bin")
         size = int(entry.get("size") or 0)
-        if not path:
-            return
+        if not path or entry.get("is_dir"):
+            return False
         if file_size_over_limit(size):
             self._set_status(i18n.t("file_too_large", name=name))
-            return
+            return False
         if self._busy:
             self._set_status(i18n.t("file_transfer_busy"))
-            return
+            return False
         self._busy = True
         self._update_busy_ui()
         self.mark_download_started(name)
         try:
-            self._send_packet(pack_download_request(path))
+            self._download(path)
         except Exception as exc:
             self._busy = False
             self._update_busy_ui()
             self._set_status(i18n.t("file_transfer_failed", error=str(exc)))
+            return False
+        return True
 
     def _go_up(self) -> None:
         self.request_list(remote_parent_path(self._current_path))

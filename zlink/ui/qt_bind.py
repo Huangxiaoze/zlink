@@ -6,10 +6,11 @@ from contextlib import contextmanager
 from typing import Any
 
 try:
-    from PySide2.QtCore import QEvent, QMimeData, QObject, QPoint, Qt, QTimer, QUrl, Signal
+    from PySide2.QtCore import QEvent, QMimeData, QObject, QPoint, QRectF, Qt, QTimer, QUrl, Signal
     from PySide2.QtGui import (
         QBrush,
         QClipboard,
+        QDrag,
         QColor,
         QFont,
         QFontDatabase,
@@ -21,6 +22,7 @@ try:
         QKeySequence,
         QMouseEvent,
         QPainter,
+        QPainterPath,
         QPen,
         QPixmap,
         QCursor,
@@ -38,6 +40,7 @@ try:
         QFileDialog,
         QFormLayout,
         QFrame,
+        QGraphicsEffect,
         QGridLayout,
         QHBoxLayout,
         QHeaderView,
@@ -66,11 +69,12 @@ try:
 
     QT_API = "PySide2"
 except ImportError:  # pragma: no cover - modern hosts
-    from PySide6.QtCore import QEvent, QMimeData, QObject, QPoint, Qt, QTimer, QUrl, Signal
+    from PySide6.QtCore import QEvent, QMimeData, QObject, QPoint, QRectF, Qt, QTimer, QUrl, Signal
     from PySide6.QtGui import (
         QAction,
         QBrush,
         QClipboard,
+        QDrag,
         QColor,
         QFont,
         QFontDatabase,
@@ -82,6 +86,7 @@ except ImportError:  # pragma: no cover - modern hosts
         QKeySequence,
         QMouseEvent,
         QPainter,
+        QPainterPath,
         QPen,
         QPixmap,
         QCursor,
@@ -99,6 +104,7 @@ except ImportError:  # pragma: no cover - modern hosts
         QFileDialog,
         QFormLayout,
         QFrame,
+        QGraphicsEffect,
         QGridLayout,
         QHBoxLayout,
         QHeaderView,
@@ -135,6 +141,15 @@ def _enum(*candidates: Any) -> Any:
 
 
 # Normalized enums used by UI / client (Qt5 + Qt6).
+DestinationIn = _enum(
+    getattr(QPainter, "CompositionMode_DestinationIn", None),
+    getattr(getattr(QPainter, "CompositionMode", None), "CompositionMode_DestinationIn", None),
+)
+WA_TranslucentBackground = _enum(
+    getattr(Qt, "WA_TranslucentBackground", None),
+    getattr(getattr(Qt, "WidgetAttribute", None), "WA_TranslucentBackground", None),
+)
+CopyAction = _enum(getattr(Qt, "CopyAction", None), getattr(getattr(Qt, "DropAction", None), "CopyAction", None))
 WA_OpaquePaintEvent = _enum(
     getattr(Qt, "WA_OpaquePaintEvent", None),
     getattr(getattr(Qt, "WidgetAttribute", None), "WA_OpaquePaintEvent", None),
@@ -411,6 +426,10 @@ Stretch = _enum(
 SansSerif = _enum(
     getattr(QFont, "SansSerif", None),
     getattr(getattr(QFont, "StyleHint", None), "SansSerif", None),
+)
+NoSubpixelAntialias = _enum(
+    getattr(QFont, "NoSubpixelAntialias", None),
+    getattr(getattr(QFont, "StyleStrategy", None), "NoSubpixelAntialias", None),
 )
 PreferDefaultHinting = _enum(
     getattr(QFont, "PreferDefaultHinting", None),

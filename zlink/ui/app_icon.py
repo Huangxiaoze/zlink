@@ -9,8 +9,8 @@ from typing import Iterable, Optional
 from .qt_bind import KeepAspectRatio, QIcon, QPixmap, SmoothTransformation
 
 _ICON: Optional[QIcon] = None
-_PNG_NAME = "app.png"
-_ICO_NAME = "app.ico"
+_PNG_NAME = "app-v2.png"
+_ICO_NAME = "app-v2.ico"
 
 
 def _candidate_dirs() -> Iterable[Path]:

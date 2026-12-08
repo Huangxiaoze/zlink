@@ -140,13 +140,13 @@ def _linux_icon_path() -> str:
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         for candidate in (
-            exe_dir / "resources" / "icon" / "app.png",
-            exe_dir / "_internal" / "resources" / "icon" / "app.png",
+            exe_dir / "resources" / "icon" / "app-v2.png",
+            exe_dir / "_internal" / "resources" / "icon" / "app-v2.png",
         ):
             if candidate.is_file():
                 return str(candidate)
     else:
-        icon = _repo_root() / "resources" / "icon" / "app.png"
+        icon = _repo_root() / "resources" / "icon" / "app-v2.png"
         if icon.is_file():
             return str(icon)
     return APP_DISPLAY_NAME

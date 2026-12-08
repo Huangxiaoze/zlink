@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import platform
 import string
 import tempfile
+from contextlib import suppress
 import threading
 import time
 import uuid
@@ -76,8 +78,12 @@ def pack_list_result(
     )
 
 
-def pack_download_request(path: str) -> bytes:
-    return pack_file_message({"op": "download", "path": str(path)}, b"")
+def pack_download_request(
+    path: str, *, file_id: str = "", offset: int = 0, prefix: str = "",
+) -> bytes:
+    return pack_file_message({
+        "op": "download", "path": str(path), "id": file_id, "offset": offset, "prefix": prefix,
+    })
 
 
 def pack_download_error(path: str, error: str) -> bytes:
@@ -366,6 +372,10 @@ def send_file(
     *,
     on_progress: Optional[Callable[[str, int, int], None]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
+    file_id: str = "",
+    offset: int = 0,
+    prefix: str = "",
+    verify: bool = False,
 ) -> Path:
     """Send one local file as FILE chunks. Returns the path that was sent."""
     path = Path(path)
@@ -375,33 +385,50 @@ def send_file(
     if file_size_over_limit(size):
         raise ValueError("file too large: %s bytes (max %s)" % (size, MAX_FILE_BYTES))
 
-    file_id = uuid.uuid4().hex
+    file_id = file_id or uuid.uuid4().hex
     name = safe_name(path.name)
-    offset = 0
+    if not 0 <= offset <= size:
+        raise ValueError("invalid file offset")
+    digest = hashlib.sha256()
     with path.open("rb") as fh:
+        remaining = offset
+        while remaining:
+            if should_stop is not None and should_stop():
+                raise InterruptedError("file transfer cancelled")
+            block = fh.read(min(CHUNK_SIZE, remaining))
+            if not block:
+                raise OSError("file changed during transfer")
+            digest.update(block)
+            remaining -= len(block)
+        if offset and digest.hexdigest() != prefix:
+            raise ValueError("source file changed")
         while True:
             if should_stop is not None and should_stop():
                 raise InterruptedError("file transfer cancelled")
             chunk = fh.read(CHUNK_SIZE)
-            if not chunk and offset == 0:
+            if not chunk and offset == size:
                 packet = pack_file_message(
                     {
                         "op": "chunk",
                         "id": file_id,
                         "name": name,
-                        "size": 0,
-                        "offset": 0,
+                        "size": size,
+                        "offset": offset,
                         "done": True,
+                        "sha256": digest.hexdigest() if verify else "",
+                        "verified": verify,
                     },
                     b"",
                 )
                 send_packet(packet)
                 if on_progress is not None:
-                    on_progress(name, 0, 0)
+                    on_progress(name, offset, size)
                 break
-            if not chunk:
-                break
-            done = offset + len(chunk) >= size
+            if not chunk or offset + len(chunk) > size:
+                raise OSError("file changed during transfer")
+            if verify:
+                digest.update(chunk)
+            done = offset + len(chunk) == size
             packet = pack_file_message(
                 {
                     "op": "chunk",
@@ -409,7 +436,9 @@ def send_file(
                     "name": name,
                     "size": int(size),
                     "offset": int(offset),
-                    "done": bool(done),
+                    "done": done,
+                    "sha256": digest.hexdigest() if verify and done else "",
+                    "verified": verify,
                 },
                 chunk,
             )
@@ -439,9 +468,33 @@ class FileAssembler:
         self._incoming: dict[str, dict] = {}
         self._lock = threading.Lock()
 
-    def clear(self) -> None:
+    def expire_partials(self, max_age: float) -> None:
+        deadline = time.monotonic() - max_age
         with self._lock:
-            for state in self._incoming.values():
+            expired = [
+                file_id for file_id, state in self._incoming.items()
+                if state["updated"] < deadline
+            ]
+        for file_id in expired:
+            self.discard(file_id)
+
+    def has_partial(self, file_id: str) -> bool:
+        with self._lock:
+            return file_id in self._incoming
+
+    def resume_position(self, file_id: str) -> tuple[int, str]:
+        with self._lock:
+            state = self._incoming.get(file_id)
+            if state is None:
+                return 0, ""
+            return state["received"], state["digest"].hexdigest()
+
+    def clear(self, keep: set[str] | None = None) -> None:
+        with self._lock:
+            for file_id, state in list(self._incoming.items()):
+                if keep and file_id in keep:
+                    continue
+                del self._incoming[file_id]
                 fh = state.get("fh")
                 path = state.get("path")
                 try:
@@ -461,7 +514,6 @@ class FileAssembler:
                             pass
                     except OSError:
                         pass
-            self._incoming.clear()
 
     def handle_payload(self, payload: bytes) -> Optional[Path]:
         try:
@@ -475,14 +527,14 @@ class FileAssembler:
         op = str(meta.get("op") or "chunk")
         if op == "cancel":
             file_id = str(meta.get("id") or "")
-            self._drop(file_id)
+            self.discard(file_id)
             return None
         if op != "chunk":
             log.debug("ignore file op=%s", op)
             return None
         return self._apply_chunk(meta, blob)
 
-    def _drop(self, file_id: str) -> None:
+    def discard(self, file_id: str) -> None:
         if not file_id:
             return
         with self._lock:
@@ -517,9 +569,15 @@ class FileAssembler:
         with self._lock:
             state = self._incoming.get(file_id)
             if state is None:
-                dest = unique_dest(transfer_dir(), name)
+                if offset:
+                    if self._on_error is not None:
+                        self._on_error("missing partial file")
+                    return None
                 try:
-                    fh = dest.open("wb")
+                    fh = tempfile.NamedTemporaryFile(
+                        mode="wb", prefix=".zlink-", suffix=".part",
+                        dir=transfer_dir(), delete=False,
+                    )
                 except OSError as exc:
                     log.exception("cannot create transfer file")
                     if self._on_error is not None:
@@ -528,27 +586,50 @@ class FileAssembler:
                 state = {
                     "name": name,
                     "size": size,
-                    "path": dest,
+                    "path": Path(fh.name),
                     "received": 0,
                     "fh": fh,
+                    "digest": hashlib.sha256(),
+                    "updated": time.monotonic(),
                 }
                 self._incoming[file_id] = state
 
-            if offset != state["received"]:
-                log.warning(
-                    "file offset mismatch id=%s expect=%s got=%s",
-                    file_id,
-                    state["received"],
-                    offset,
-                )
+            if (
+                offset != state["received"] or size != state["size"]
+                or offset + len(blob) > size or done != (offset + len(blob) == size)
+            ):
+                state["fh"].close()
+                Path(state["path"]).unlink(missing_ok=True)
+                del self._incoming[file_id]
+                if self._on_error is not None:
+                    self._on_error("invalid file chunk")
+                return None
             state["fh"].write(blob)
+            state["digest"].update(blob)
+            state["updated"] = time.monotonic()
+            expected = meta.get("sha256")
+            if done and (expected or meta.get("verified")) and expected != state["digest"].hexdigest():
+                state["fh"].close()
+                Path(state["path"]).unlink(missing_ok=True)
+                del self._incoming[file_id]
+                if self._on_error is not None:
+                    self._on_error("file integrity check failed")
+                return None
             state["received"] = offset + len(blob)
             received = int(state["received"])
             total = int(state["size"])
             if done or (total > 0 and received >= total):
                 state["fh"].close()
-                completed = Path(state["path"])
-                del self._incoming[file_id]
+                partial = Path(state["path"])
+                completed = unique_dest(partial.parent, name)
+                try:
+                    partial.replace(completed)
+                except OSError:
+                    with suppress(OSError):
+                        partial.unlink()
+                    raise
+                finally:
+                    del self._incoming[file_id]
 
         if self._on_progress is not None and completed is None:
             self._on_progress(name, min(received, total or received), total or received)

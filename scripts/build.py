@@ -29,8 +29,8 @@ SCRIPTS = ROOT / "scripts"
 NAME = "ZLink"
 PKG_NAME = "zlink"
 ISS = SCRIPTS / "windows" / "zlink.iss"
-ICON_PNG = ROOT / "resources" / "icon" / "app.png"
-ICON_ICO = ROOT / "resources" / "icon" / "app.ico"
+ICON_PNG = ROOT / "resources" / "icon" / "app-v2.png"
+ICON_ICO = ROOT / "resources" / "icon" / "app-v2.ico"
 OPT_DIR = "/opt/%s" % PKG_NAME
 
 
@@ -43,8 +43,37 @@ def _app_version() -> str:
     return "0.0.0"
 
 
+def _windows_version_file(version: str) -> Path:
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo, StringFileInfo, StringStruct, StringTable,
+        VarFileInfo, VarStruct, VSVersionInfo,
+    )
+
+    numbers = tuple(int(part) for part in version.split("."))
+    if not 1 <= len(numbers) <= 4 or any(not 0 <= part <= 65535 for part in numbers):
+        raise ValueError("invalid Windows version: %s" % version)
+    version_tuple = numbers + (0,) * (4 - len(numbers))
+    info = VSVersionInfo(
+        ffi=FixedFileInfo(filevers=version_tuple, prodvers=version_tuple),
+        kids=[
+            StringFileInfo([StringTable("040904B0", [
+                StringStruct("FileDescription", NAME),
+                StringStruct("FileVersion", version),
+                StringStruct("OriginalFilename", NAME + ".exe"),
+                StringStruct("ProductName", NAME),
+                StringStruct("ProductVersion", version),
+            ])]),
+            VarFileInfo([VarStruct("Translation", [1033, 1200])]),
+        ],
+    )
+    BUILD.mkdir(parents=True, exist_ok=True)
+    path = BUILD / "windows-version.txt"
+    path.write_text(str(info), encoding="utf-8")
+    return path
+
+
 def _ensure_app_ico() -> Path | None:
-    """Build a multi-size .ico from app.png for Windows exe / installer."""
+    """Build a multi-size .ico from app-v2.png for Windows exe / installer."""
     if not ICON_PNG.is_file():
         print("WARNING: app icon PNG missing:", ICON_PNG, file=sys.stderr)
         return ICON_ICO if ICON_ICO.is_file() else None
@@ -55,11 +84,15 @@ def _ensure_app_ico() -> Path | None:
         return ICON_ICO if ICON_ICO.is_file() else None
 
     img = Image.open(ICON_PNG).convert("RGBA")
-    # Drop near-white canvas margins so taskbar/desktop icons look tighter.
+    # Tighten transparent margins while keeping square Windows icon frames.
     alpha = img.split()[-1]
     bbox = alpha.getbbox()
     if bbox:
         img = img.crop(bbox)
+        side = max(img.size)
+        square = Image.new("RGBA", (side, side))
+        square.paste(img, ((side - img.width) // 2, (side - img.height) // 2))
+        img = square
     sizes = [(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
     ICON_ICO.parent.mkdir(parents=True, exist_ok=True)
     img.save(ICON_ICO, format="ICO", sizes=sizes)
@@ -522,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if not args.console:
         cmd.append("--windowed")
+    if system == "windows":
+        cmd.extend(["--version-file", str(_windows_version_file(version))])
     if icon_ico is not None:
         cmd.extend(["--icon", str(icon_ico)])
 

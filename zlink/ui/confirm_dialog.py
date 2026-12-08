@@ -41,7 +41,8 @@ from .qt_bind import (
     qt_has_flag,
     widget_painter,
 )
-from .themes import CURRENT, button_pressed
+from . import themes
+from .themes import button_pressed
 from .toggle_switch import ToggleSwitch
 
 
@@ -53,6 +54,7 @@ ICON_CLOSE = "close"
 ICON_FULLSCREEN = "fullscreen"
 ICON_EXIT_FULLSCREEN = "exit_fullscreen"
 ICON_ADD = "add"
+ICON_CONNECT = "connect"
 
 
 def _polish(*widgets: QWidget) -> None:
@@ -131,6 +133,14 @@ def _draw_chrome_icon(painter: QPainter, kind: str, cx: float, cy: float, color:
         painter.drawLine(int(round(cx)), int(round(cy - arm)), int(round(cx)), int(round(cy + arm)))
         return
 
+    if kind == ICON_CONNECT:
+        painter.setPen(_stroke_pen(color, 1.8, round_caps=True))
+        x, y = round(cx), round(cy)
+        painter.drawLine(x - 7, y, x + 7, y)
+        painter.drawLine(x + 2, y - 5, x + 7, y)
+        painter.drawLine(x + 7, y, x + 2, y + 5)
+        return
+
     if kind in (ICON_FULLSCREEN, ICON_EXIT_FULLSCREEN):
         painter.setPen(_stroke_pen(color, 1.35, round_caps=True))
         box = 10.0
@@ -204,20 +214,20 @@ class WindowChromeButton(QPushButton):
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        # Close: Win11-style solid red hover/press with a white X.
+        # Use the themed danger fill for the close button.
         if self._kind == ICON_CLOSE:
             painter = QPainter(self)
             painter.setRenderHint(Antialiasing, True)
             pressed = bool(self.isDown())
             hovered = bool(self.underMouse())
             if pressed or hovered:
-                bg = QColor(CURRENT.danger_hover if pressed else CURRENT.danger)
+                bg = QColor(themes.CURRENT.danger_hover if pressed else themes.CURRENT.danger)
                 painter.setPen(NoPen)
                 painter.setBrush(bg)
                 painter.drawRoundedRect(self.rect(), 6, 6)
-                ink = QColor(255, 255, 255)
+                ink = QColor(themes.contrast_text(bg.name()))
             else:
-                ink = QColor(CURRENT.muted)
+                ink = QColor(themes.CURRENT.muted)
             _draw_chrome_icon(
                 painter, self._kind, self.width() * 0.5, self.height() * 0.5, ink
             )
@@ -228,10 +238,13 @@ class WindowChromeButton(QPushButton):
         # Squares look sharper without AA; lines prefer AA.
         use_aa = self._kind not in (ICON_MAXIMIZE, ICON_RESTORE)
         painter.setRenderHint(Antialiasing, use_aa)
-        if self.underMouse():
-            ink = QColor(CURRENT.text)
+        if self._kind == ICON_CONNECT:
+            colors = themes.CURRENT
+            ink = QColor(colors.accent_2 if self.underMouse() or self.isDown() else colors.accent)
+        elif self.underMouse():
+            ink = QColor(themes.CURRENT.text)
         else:
-            ink = QColor(CURRENT.muted)
+            ink = QColor(themes.CURRENT.muted)
         _draw_chrome_icon(painter, self._kind, self.width() * 0.5, self.height() * 0.5, ink)
 
 
@@ -263,17 +276,17 @@ class HeaderSettingsButton(QPushButton):
             hovered = self.underMouse()
             pressed = self.isDown()
             if pressed:
-                fill = QColor(button_pressed(CURRENT))
-                border = QColor(CURRENT.line)
-                ink = QColor(CURRENT.accent_2 if hasattr(CURRENT, "accent_2") else CURRENT.accent)
+                fill = QColor(button_pressed(themes.CURRENT))
+                border = QColor(themes.CURRENT.line)
+                ink = QColor(themes.CURRENT.accent_2 if hasattr(themes.CURRENT, "accent_2") else themes.CURRENT.accent)
             elif hovered:
-                fill = QColor(CURRENT.btn_hover)
-                border = QColor(CURRENT.line)
-                ink = QColor(CURRENT.accent)
+                fill = QColor(themes.CURRENT.btn_hover)
+                border = QColor(themes.CURRENT.line)
+                ink = QColor(themes.CURRENT.accent)
             else:
-                fill = QColor(getattr(CURRENT, "card", CURRENT.bg))
-                border = QColor(CURRENT.line)
-                ink = QColor(CURRENT.muted)
+                fill = QColor(getattr(themes.CURRENT, "card", themes.CURRENT.bg))
+                border = QColor(themes.CURRENT.line)
+                ink = QColor(themes.CURRENT.muted)
             painter.setPen(QPen(border, 1.0))
             painter.setBrush(fill)
             painter.drawRoundedRect(rect, 8, 8)
@@ -348,11 +361,11 @@ class PasswordEyeButton(QPushButton):
             painter.setRenderHint(Antialiasing, True)
             if self.underMouse() or self.isDown():
                 painter.setPen(NoPen)
-                painter.setBrush(QColor(CURRENT.btn_hover))
+                painter.setBrush(QColor(themes.CURRENT.btn_hover))
                 painter.drawEllipse(self.rect().adjusted(3, 3, -3, -3))
-                ink = QColor(CURRENT.accent)
+                ink = QColor(themes.CURRENT.accent)
             else:
-                ink = QColor(CURRENT.muted)
+                ink = QColor(themes.CURRENT.muted)
             _draw_password_eye(painter, self.width() * 0.5, self.height() * 0.5, ink, visible=self._revealed)
 
     def retranslate(self) -> None:
@@ -804,19 +817,6 @@ class QuickConnectDialog(QDialog):
         body_l = QVBoxLayout(body)
         body_l.setContentsMargins(24, 16, 24, 16)
         body_l.setSpacing(10)
-
-        lbl_eye = QLabel(i18n.t("tip"))
-        lbl_eye.setObjectName("confirmEyebrow")
-        body_l.addWidget(lbl_eye)
-
-        lbl_title = QLabel(i18n.t("quick_connect"))
-        lbl_title.setObjectName("confirmTitle")
-        body_l.addWidget(lbl_title)
-
-        lbl_msg = QLabel(i18n.t("quick_connect_hint"))
-        lbl_msg.setObjectName("confirmMessage")
-        lbl_msg.setWordWrap(True)
-        body_l.addWidget(lbl_msg)
 
         lbl_host = QLabel(i18n.t("quick_host"))
         lbl_host.setObjectName("confirmMessage")

@@ -5,7 +5,7 @@ import os
 import sys
 
 from .qt_bind import (
-    PreferDefaultHinting,
+    NoSubpixelAntialias,
     QFont,
     QGuiApplication,
     SansSerif,
@@ -15,21 +15,19 @@ from .qt_bind import (
 
 log = logging.getLogger(__name__)
 
-CJK_FAMILIES = [
+CJK_FAMILIES = (
     "Noto Sans CJK SC",
-    "Noto Sans CJK JP",
-    "Noto Sans CJK",
     "Noto Sans SC",
     "Source Han Sans SC",
+    "Droid Sans Fallback",
     "WenQuanYi Micro Hei",
     "WenQuanYi Zen Hei",
-    "Microsoft YaHei UI",
-    "Microsoft YaHei",
-    "PingFang SC",
-    "Hiragino Sans GB",
-    "Arial Unicode MS",
-    "Sans Serif",
-]
+)
+
+PLATFORM_CJK_FAMILIES = {
+    "win32": ("Microsoft YaHei UI", "Microsoft YaHei", "DengXian"),
+    "darwin": ("PingFang SC", "Hiragino Sans GB"),
+}
 
 
 def ensure_utf8_stdio() -> None:
@@ -48,28 +46,18 @@ def ensure_utf8_stdio() -> None:
 
 def apply_app_font(app: QGuiApplication, point_size: int = 10) -> str:
     available = set(font_db_families())
-    chosen = next((name for name in CJK_FAMILIES if name in available), None)
-    font = QFont()
-    families = [chosen, *CJK_FAMILIES] if chosen else list(CJK_FAMILIES)
-    # Drop Nones while preserving order.
-    ordered: list[str] = []
-    for name in families:
-        if name and name not in ordered:
-            ordered.append(name)
-    set_font_families(font, ordered)
+    candidates = (*PLATFORM_CJK_FAMILIES.get(sys.platform, ()), *CJK_FAMILIES)
+    installed = [name for name in candidates if name in available]
+
+    font = QFont(app.font())
+    if installed:
+        set_font_families(font, installed)
+    elif sys.platform.startswith("linux"):
+        log.warning("No preferred CJK font found. Install fonts-noto-cjk or fonts-wqy-microhei.")
+
     font.setPointSize(point_size)
-    font.setStyleHint(SansSerif)
-    if PreferDefaultHinting is not None:
-        try:
-            font.setHintingPreference(PreferDefaultHinting)
-        except Exception:
-            pass
+    # Grayscale coverage keeps glyph edges neutral on translucent windows.
+    font.setStyleHint(SansSerif, NoSubpixelAntialias)
     app.setFont(font)
-    if chosen:
-        log.info("UI font: %s", chosen)
-        return chosen
-    log.warning(
-        "No preferred CJK font found. On Ubuntu 18.04 install: "
-        "sudo apt install fonts-noto-cjk  (or fonts-wqy-microhei)"
-    )
+    log.info("UI font: %s", font.family())
     return font.family()

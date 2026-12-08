@@ -15,6 +15,7 @@ class EncodedFrame:
     src_height: int
     quality: int
     scale: float
+    monitor: int = 0
 
 
 def encode_bgra(

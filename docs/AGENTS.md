@@ -22,7 +22,7 @@
 - 完整商业级安全（端到端审计、证书体系、权限细粒度控制）
 - WebRTC / 硬件编码（NVENC/VideoToolbox）优先路径
 - 公网识别码解析（无中继时识别码仅为本地展示标识）
-- 多显示器选择 UI、任意目录大文件传输（剪贴板文件有大小上限）
+- 自动跟踪显示器热插拔、提供跨应用重启的文件断点续传
 
 ## 2. 架构决策（思考结论）
 
@@ -202,6 +202,10 @@ FILE meta（与剪贴板文件通道独立，不经系统剪贴板）：
 - 列目录：控制端 `{"op":"list","path"}` → 被控端 `list_ok` / `list_err`（entries 含 name/path/is_dir/size/mtime）
 - 远程下载：控制端 `{"op":"download","path"}` → 被控端回传 `chunk` 分片（或 `download_err`）
 - 能力协商：HELLO_ACK `features` 含 `"file_transfer"`
+
+SESSION（追加消息类型 12）：仅在 `HELLO_ACK.features` 包含 `session_tools` 时使用。控制端发送 `ping`（带 `stamp`）或 `monitor`（带 `index`），被控端回复 `pong` 或在后续画面元数据中标记显示器索引。鼠标事件使用当前画面标记的索引。被控端在握手返回 `input_allowed`，并按本地配置检查键鼠、剪贴板、文件与终端权限。
+
+FILE 扩展：`file_resume` 能力支持下载偏移和前缀 SHA-256、`download_cancel`，以及上传的 `upload_resume` / `upload_position`、`upload_done` / `upload_error`。带 `verified` 的传输要求最后一块包含完整 SHA-256，校验成功后才将临时文件移到目标名。
 
 TERM meta：
 

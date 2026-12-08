@@ -48,7 +48,7 @@ from ..ui.qt_bind import (
     set_font_families,
     widget_painter,
 )
-from ..ui.themes import CURRENT
+from ..ui import themes
 from .terminal_pty import FEATURE_TERMINAL
 
 log = logging.getLogger(__name__)
@@ -171,9 +171,10 @@ class TerminalCanvas(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         with widget_painter(self) as painter:
-            painter.fillRect(self.rect(), QColor("#0E151C"))
+            colors = themes.CURRENT
+            painter.fillRect(self.rect(), QColor(colors.side_input_bg))
             if self.screen is None:
-                painter.setPen(QColor(CURRENT.text))
+                painter.setPen(QColor(colors.side_muted))
                 painter.drawText(
                     self.rect(),
                     qt_enum_int(AlignLeft) | qt_enum_int(AlignTop),
@@ -181,7 +182,7 @@ class TerminalCanvas(QWidget):
                 )
                 return
             painter.setFont(self._font)
-            painter.setPen(QColor("#D7E2EA"))
+            painter.setPen(QColor(colors.side_input_text))
             try:
                 lines = list(self.screen.display)
             except Exception:
@@ -197,7 +198,7 @@ class TerminalCanvas(QWidget):
                         cy,
                         max(2, self._cell_w // 3),
                         self._cell_h,
-                        QColor(CURRENT.accent),
+                        QColor(colors.pass_value),
                     )
                 except Exception:
                     pass
@@ -632,6 +633,8 @@ class DirectTerminalWindow(QDialog):
                 reason = str(ack.get("reason") or "auth_failed")
                 if reason == "auth_failed":
                     raise ProtocolError(i18n.t("viewer_auth_failed"))
+                if reason in {"permission_denied", "version_mismatch"}:
+                    raise ProtocolError(i18n.t("session_error_" + reason))
                 if reason == "busy":
                     raise ProtocolError(i18n.t("terminal_busy"))
                 raise ProtocolError(reason)

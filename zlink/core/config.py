@@ -44,6 +44,10 @@ class HostConfig:
     net: NetConfig
     stream: StreamConfig
     bind_require_password: bool = True
+    allow_input: bool = True
+    allow_clipboard: bool = True
+    allow_files: bool = True
+    allow_terminal: bool = True
 
 
 @dataclass
