@@ -118,6 +118,8 @@ class Device:
     os_name: str = ""
     last_connected: float | None = None
     created_at: float = field(default_factory=time.time)
+    wake_mac: str = ""
+    rdp_port: int = 0
 
     @staticmethod
     def create(
@@ -127,6 +129,8 @@ class Device:
         password: str = "",
         notes: str = "",
         os_name: str = "",
+        wake_mac: str = "",
+        rdp_port: int = 0,
     ) -> Device:
         return Device(
             id=uuid.uuid4().hex,
@@ -136,6 +140,8 @@ class Device:
             password=password,
             notes=notes.strip(),
             os_name=(os_name or "").strip(),
+            wake_mac=wake_mac,
+            rdp_port=rdp_port,
         )
 
 
@@ -160,6 +166,12 @@ class AppSettings:
     start_minimized: bool = True
     # Bump when default stream quality changes so old installs get upgraded once.
     settings_version: int = 3
+
+
+def _load_rdp_port(value: object) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535:
+        return value
+    return 0
 
 
 class DeviceStore:
@@ -226,8 +238,6 @@ class DeviceStore:
         )
         if not self.settings.host_password:
             self.settings.host_password = _make_verify_code()
-        if int(settings.get("settings_version") or 0) < 3:
-            self.save()
         self.devices = []
         for item in raw.get("devices") or []:
             try:
@@ -240,12 +250,16 @@ class DeviceStore:
                         password=str(item.get("password") or ""),
                         notes=str(item.get("notes") or ""),
                         os_name=str(item.get("os_name") or ""),
+                        wake_mac=str(item.get("wake_mac") or ""),
+                        rdp_port=_load_rdp_port(item.get("rdp_port")),
                         last_connected=item.get("last_connected"),
                         created_at=float(item.get("created_at") or time.time()),
                     )
                 )
             except (TypeError, ValueError):
                 continue
+        if int(settings.get("settings_version") or 0) < 3:
+            self.save()
 
     def save(self) -> None:
         self.settings.host_port = DEFAULT_PORT

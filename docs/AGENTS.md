@@ -284,6 +284,10 @@ TERM meta：
 - `heartbeat_timeout_s = 8.0`
 - `send_queue_size = 2`（FRAME 队列极短，促发丢帧）
 
+## 局域网唤醒与远程登录
+
+设备配置保存可选的目标 MAC 地址和 RDP 端口。控制端发送 WoL 广播，并在后台等待目标 TCP 端口响应。远程登录通过本机系统客户端发起，系统客户端与被控端负责认证。WoL 和 RDP 均独立于 ZLink 帧协议。
+
 ## 7. Agent 协作约定
 
 修改本项目时：

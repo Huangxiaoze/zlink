@@ -4,6 +4,7 @@ import logging
 import queue
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from .qt_bind import (
@@ -41,6 +42,7 @@ from .qt_bind import (
     QMainWindow,
     QMenu,
     QObject,
+    QProcess,
     QPushButton,
     QScrollArea,
     QSplitter,
@@ -76,6 +78,9 @@ from ..features.file_transfer import (
     send_file,
 )
 from ..features.terminal_view import DirectTerminalWindow
+from ..features.unattended_access import (
+    RDP_DEFAULT_PORT, normalize_mac, rdp_command, send_wake_packet, wait_for_service,
+)
 from ..session.client import RemoteClientPage, ViewerShell
 from ..session.host import RemoteHost
 from .app_icon import apply_app_icon
@@ -319,9 +324,8 @@ class DeviceCard(QFrame):
 
     def bind(self, device: Device, status_key: str) -> None:
         self.setToolTip(i18n.t("device_card_menu"))
-        status_text, status_qss = _status_style(status_key)
-        self.lbl_status.setText(status_text)
-        self.lbl_status.setStyleSheet(status_qss)
+        self._status_key = status_key
+        self.set_wake_status("")
         self.lbl_os.set_system(device.os_name)
         self.lbl_name.setText(device.name)
         self.lbl_host.setText(device.host)
@@ -332,6 +336,18 @@ class DeviceCard(QFrame):
         self.btn_connect.setText(i18n.t("remote_control"))
 
     def set_selected(self, selected: bool) -> None:
+    def set_wake_status(self, wake_key: str) -> None:
+        status, style = _status_style(self._status_key)
+        if wake_key:
+            notice = i18n.t(wake_key)
+            self.lbl_status.setText(notice)
+            self.lbl_status.setStyleSheet(f"color:{THEME.text}; background:{THEME.unknown_bg};")
+            self.lbl_status.setToolTip(f"{notice} · {status}")
+        else:
+            self.lbl_status.setText(status)
+            self.lbl_status.setStyleSheet(style)
+            self.lbl_status.setToolTip("")
+
         self.setProperty("selected", selected)
         self.style().unpolish(self)
         self.style().polish(self)
@@ -391,10 +407,16 @@ class DeviceDialog(QDialog):
         pwd_l.addLayout(show_row)
         self.notes = QLineEdit(device.notes if device else "")
         form.addRow(i18n.t("field_name"), self.name)
+        self.wake_mac = QLineEdit(device.wake_mac if device else "")
+        self.wake_mac.setPlaceholderText(i18n.t("wake_mac_placeholder"))
+        self.rdp_port = QLineEdit(str(device.rdp_port) if device and device.rdp_port else "")
+        self.rdp_port.setPlaceholderText(i18n.t("rdp_port_placeholder", port=RDP_DEFAULT_PORT))
         form.addRow(i18n.t("field_host"), self.host)
         form.addRow(i18n.t("field_password"), pwd_wrap)
         form.addRow(i18n.t("field_notes"), self.notes)
 
+        form.addRow(i18n.t("wake_mac"), self.wake_mac)
+        form.addRow(i18n.t("rdp_port"), self.rdp_port)
         buttons = make_dialog_button_box(Save, Cancel)
         buttons.button(Save).setText(i18n.t("save"))
         buttons.button(Cancel).setText(i18n.t("cancel"))
@@ -418,25 +440,31 @@ class DeviceDialog(QDialog):
             show_warning(self, title=i18n.t("tip"), message=i18n.t("fill_host"))
             return
         name = self.name.text().strip() or host
-        if self._device:
-            self.result_device = Device(
-                id=self._device.id,
-                name=name,
-                host=host,
-                port=DEFAULT_PORT,
-                password=self.password.text(),
-                notes=self.notes.text().strip(),
-                os_name=self._device.os_name,
-                last_connected=self._device.last_connected,
-                created_at=self._device.created_at,
-            )
-        else:
-            self.result_device = Device.create(
-                name=name,
-                host=host,
-                password=self.password.text(),
-                notes=self.notes.text().strip(),
-            )
+        mac = self.wake_mac.text().strip()
+        if mac:
+            try:
+                mac = normalize_mac(mac)
+            except ValueError:
+                show_warning(self, title=i18n.t("tip"), message=i18n.t("wake_invalid_mac"))
+                return
+
+        port_text = self.rdp_port.text().strip()
+        port = int(port_text) if port_text.isascii() and port_text.isdecimal() and len(port_text) <= 5 else 0
+        if port_text and not 1 <= port <= 65535:
+            show_warning(self, title=i18n.t("tip"), message=i18n.t("rdp_invalid_port"))
+            return
+
+        device = self._device or Device.create(name, host)
+        self.result_device = replace(
+            device,
+            name=name,
+            host=host,
+            port=DEFAULT_PORT,
+            password=self.password.text(),
+            notes=self.notes.text().strip(),
+            wake_mac=mac,
+            rdp_port=port,
+        )
         self.accept()
 
 
@@ -575,6 +603,7 @@ class SettingsDialog(QDialog):
 class MainWindow(QMainWindow):
     probe_done = Signal(dict)
     host_crashed = Signal()
+    wake_done = Signal(str, object, str)
     host_clip_wakeup = Signal()
     host_file_wakeup = Signal()
 
@@ -587,6 +616,7 @@ class MainWindow(QMainWindow):
         self._host_thread: threading.Thread | None = None
         self._probe_stop = threading.Event()
         self._viewer_shell: ViewerShell | None = None
+        self._wake_jobs: dict[str, tuple[threading.Event, str]] = {}
         self._terminals: list[DirectTerminalWindow] = []
         self._host_clip: ClipboardBridge | None = None
         self._host_clip_timer: QTimer | None = None
@@ -603,6 +633,7 @@ class MainWindow(QMainWindow):
 
         self.probe_done.connect(self._apply_probe)
         self.host_crashed.connect(self._on_host_crashed)
+        self.wake_done.connect(self._finish_wake)
         self.host_clip_wakeup.connect(self._drain_host_clipboard_in)
         self.host_file_wakeup.connect(self._drain_host_file_in)
 
@@ -1080,6 +1111,9 @@ class MainWindow(QMainWindow):
             self.empty_host.show()
             if self.search.text().strip():
                 self.lbl_device_empty.setText(i18n.t("device_empty_search"))
+            job = self._wake_jobs.get(device.id)
+            if job is not None:
+                card.set_wake_status(job[1])
             else:
                 self.lbl_device_empty.setText(i18n.t("device_empty"))
             return
@@ -1147,6 +1181,9 @@ class MainWindow(QMainWindow):
             return
         self._launch_client(device.host, DEFAULT_PORT, device.password, device.name, device.id)
 
+        device = self.store.get(device_id)
+        if device is None:
+            return
     def _on_card_term_activated(self, device_id: str) -> None:
         self._selected_device_id = device_id
         device = self.store.get(device_id)
@@ -1155,6 +1192,11 @@ class MainWindow(QMainWindow):
         self._launch_terminal(device.host, DEFAULT_PORT, device.password, device.name, device.id)
 
     def _on_card_context_menu(self, device_id: str, global_pos) -> None:
+        act_wake = menu.addAction(i18n.t("wake_device"))
+        job = self._wake_jobs.get(device_id)
+        act_wake.setEnabled(bool(device.wake_mac) and not (job and job[1] in {"wake_sending", "wake_waiting"}))
+        act_rdp = menu.addAction(i18n.t("rdp_login"))
+        act_rdp.setEnabled(bool(device.rdp_port))
         self._on_card_selected(device_id)
         menu = QMenu(self)
         act_desktop = QAction(i18n.t("remote_control"), menu)
@@ -1163,11 +1205,91 @@ class MainWindow(QMainWindow):
         act_delete = QAction(i18n.t("delete"), menu)
         menu.addAction(act_desktop)
         menu.addAction(act_term)
+        elif chosen is act_wake:
+            self._wake_device(device_id)
+        elif chosen is act_rdp:
+            self._remote_login(device_id)
         menu.addSeparator()
         menu.addAction(act_edit)
         menu.addAction(act_delete)
         chosen = menu_exec(menu, global_pos)
         if chosen is act_desktop:
+    def _wake_device(self, device_id: str) -> None:
+        device = self.store.get(device_id)
+        job = self._wake_jobs.get(device_id)
+        if device is None or not device.wake_mac or (job and job[1] in {"wake_sending", "wake_waiting"}):
+            return
+
+        stop = threading.Event()
+        host = device.host.strip("[]")
+        rdp_port = device.rdp_port
+        port = rdp_port or device.port
+        mac = device.wake_mac
+        self._wake_jobs[device_id] = (stop, "wake_sending")
+        self._set_card_wake_status(device_id, "wake_sending")
+
+        def worker() -> None:
+            try:
+                send_wake_packet(mac)
+            except (OSError, ValueError) as exc:
+                log.warning("could not send Wake-on-LAN packet: %s", exc)
+                if not stop.is_set():
+                    self.wake_done.emit(device_id, stop, "wake_send_failed")
+                return
+            if stop.is_set():
+                return
+            self.wake_done.emit(device_id, stop, "wake_waiting")
+            ready = wait_for_service(host, port, stop)
+            if not stop.is_set():
+                state = ("rdp_ready" if rdp_port else "wake_ready") if ready else "wake_timeout"
+                self.wake_done.emit(device_id, stop, state)
+
+        threading.Thread(target=worker, name="wake-device", daemon=True).start()
+
+    def _set_card_wake_status(self, device_id: str, state: str) -> None:
+        card = self._device_cards.get(device_id)
+        if card is not None:
+            card.set_wake_status(state)
+
+    def _finish_wake(self, device_id: str, stop: threading.Event, state: str) -> None:
+        job = self._wake_jobs.get(device_id)
+        if job is None or job[0] is not stop:
+            return
+        self._wake_jobs[device_id] = (stop, state)
+        self._set_card_wake_status(device_id, state)
+        if state == "wake_waiting":
+            return
+
+        def clear_result() -> None:
+            if self._wake_jobs.get(device_id) == (stop, state):
+                self._clear_wake(device_id)
+
+        QTimer.singleShot(10000, clear_result)
+
+    def _clear_wake(self, device_id: str) -> None:
+        job = self._wake_jobs.pop(device_id, None)
+        if job is not None:
+            job[0].set()
+            self._set_card_wake_status(device_id, "")
+
+    def _remote_login(self, device_id: str) -> None:
+        device = self.store.get(device_id)
+        if device is None or not device.rdp_port:
+            return
+        try:
+            command = rdp_command(device.host, device.rdp_port)
+        except ValueError:
+            show_warning(self, title=i18n.t("tip"), message=i18n.t("rdp_invalid_host"))
+            return
+        if command is None:
+            show_warning(self, title=i18n.t("tip"), message=i18n.t("rdp_client_missing"))
+            return
+        program, arguments = command
+        result = QProcess.startDetached(program, arguments)
+        started = result[0] if isinstance(result, tuple) else result
+        if not started:
+            show_error(self, title=i18n.t("error"), message=i18n.t("rdp_launch_failed"))
+
             self._on_card_activated(device_id)
         elif chosen is act_term:
             self._on_card_term_activated(device_id)
@@ -1188,6 +1310,7 @@ class MainWindow(QMainWindow):
             self._selected_device_id = dialog.result_device.id
             self._reload_devices()
             self._probe_now()
+            self._clear_wake(device.id)
 
     def _edit_device(self, device_id: str | None = None) -> None:
         device = self.store.get(device_id) if device_id else self._selected_device()
@@ -1207,6 +1330,7 @@ class MainWindow(QMainWindow):
             return
         if not ask_confirm(
             self,
+        self._clear_wake(device.id)
             title=i18n.t("delete_title"),
             message=i18n.t("delete_confirm", name=device.name),
             eyebrow=i18n.t("confirm"),
@@ -1889,6 +2013,8 @@ class MainWindow(QMainWindow):
     def _shutdown_app(self) -> None:
         self._probe_stop.set()
         self._stop_host_clipboard()
+        for device_id in tuple(self._wake_jobs):
+            self._clear_wake(device_id)
         if self._host is not None:
             self._stop_host()
         shell = self._viewer_shell
