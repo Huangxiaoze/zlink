@@ -288,6 +288,12 @@ TERM meta：
 
 设备配置保存可选的目标 MAC 地址和 RDP 端口。控制端发送 WoL 广播，并在后台等待目标 TCP 端口响应。远程登录通过本机系统客户端发起，系统客户端与被控端负责认证。WoL 和 RDP 均独立于 ZLink 帧协议。
 
+## MCP 桌面控制端
+
+Windows 安装包提供独立的控制台程序 `zlink-mcp.exe`，由 MCP 客户端启动并通过 stdio 通信。源码入口 `main.py mcp` 与可执行文件共用 `zlink/mcp_cli.py` 的参数处理。目标地址由启动参数固定，验证码从 `ZLINK_MCP_PASSWORD` 读取。MCP 控制端复用 `role=client` 握手、单桌面会话以及被控端键鼠权限。接收线程只保留默认显示器的最新 JPEG，空闲时发送心跳，退出或调用 `disconnect` 时释放连接。Windows 打包时将 MCP SDK 和 Python 运行环境封装进独立程序。源码模式通过 Python 3.10+ 安装独立 MCP 依赖。
+
+新版被控端支持通过鉴权后的 `role=probe, desktop_status=true` 查询状态，此请求不获取桌面锁。多屏继续使用 SESSION 的 `monitor` 操作和带显示器索引的 FRAME、MOUSE 消息。粘贴和 Windows 窗口操作分别通过 `paste_text`、`window_control` 能力协商，以 SESSION 的 `desktop_result` 回复请求 ID 和执行结果。粘贴由 GUI 线程更新剪贴板，收到应用确认后才发送粘贴快捷键。窗口工具受被控端键鼠权限控制。
+
 ## 7. Agent 协作约定
 
 修改本项目时：

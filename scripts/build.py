@@ -27,6 +27,7 @@ DIST = ROOT / "dist"
 BUILD = ROOT / "build"
 SCRIPTS = ROOT / "scripts"
 NAME = "ZLink"
+MCP_NAME = "zlink-mcp"
 PKG_NAME = "zlink"
 ISS = SCRIPTS / "windows" / "zlink.iss"
 ICON_PNG = ROOT / "resources" / "icon" / "app-v2.png"
@@ -216,10 +217,11 @@ def _build_installer(version: str) -> int:
         return 2
 
     app_dir = DIST / NAME
-    exe = app_dir / ("%s.exe" % NAME)
-    if not exe.is_file():
-        print("ERROR: missing PyInstaller output:", exe, file=sys.stderr)
-        return 1
+    for name in (NAME, MCP_NAME):
+        exe = app_dir / f"{name}.exe"
+        if not exe.is_file():
+            print("ERROR: missing PyInstaller output:", exe, file=sys.stderr)
+            return 1
 
     # Forward slashes avoid Inno Setup /D backslash-escape issues on Windows.
     repo_root = str(ROOT).replace("\\", "/")
@@ -242,6 +244,24 @@ def _build_installer(version: str) -> int:
     else:
         print("OK — installer build finished (check dist/)")
     return 0
+
+
+def _build_windows_mcp(out_dir: Path) -> int:
+    cmd = [
+        sys.executable, "-m", "PyInstaller",
+        "--noconfirm", "--clean", "--onefile", "--console",
+        "--name", MCP_NAME,
+        "--paths", str(ROOT),
+        "--distpath", str(out_dir),
+        "--workpath", str(BUILD),
+        "--specpath", str(BUILD),
+        str(ROOT / "zlink" / "mcp_cli.py"),
+    ]
+    print("Running :", " ".join(cmd), flush=True)
+    result = subprocess.run(cmd, cwd=ROOT)
+    if result.returncode == 0:
+        print("OK — Windows MCP exe:", out_dir / f"{MCP_NAME}.exe")
+    return result.returncode
 
 
 def _deb_arch() -> str:
@@ -526,6 +546,16 @@ def main(argv: list[str] | None = None) -> int:
         print("  pip install -r requirements.txt -r requirements-build.txt", file=sys.stderr)
         return 1
 
+    if system == "windows":
+        if sys.version_info < (3, 10):
+            print("ERROR: Windows builds with MCP require Python 3.10 or newer.", file=sys.stderr)
+            return 1
+        try:
+            from mcp.server.fastmcp import FastMCP  # noqa: F401
+        except ImportError:
+            print("Install Windows MCP build deps: pip install -r requirements-mcp.txt", file=sys.stderr)
+            return 1
+
     if args.clean:
         for path in (DIST, BUILD):
             if path.exists():
@@ -562,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cmd.extend(_qt_collect_args())
     cmd.extend(["--collect-submodules", "zlink"])
+    cmd.extend(["--exclude-module", "zlink.features.mcp_server"])
     cmd.extend(_hidden_imports())
     cmd.extend(_datas_args())
     cmd.append(str(ROOT / "main.py"))
@@ -575,6 +606,11 @@ def main(argv: list[str] | None = None) -> int:
     proc = subprocess.run(cmd, cwd=str(ROOT))
     if proc.returncode != 0:
         return proc.returncode
+
+    if system == "windows":
+        result = _build_windows_mcp(DIST if use_onefile else DIST / NAME)
+        if result != 0:
+            return result
 
     if system == "darwin":
         app = DIST / ("%s.app" % NAME)

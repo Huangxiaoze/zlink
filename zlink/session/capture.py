@@ -23,6 +23,7 @@ class ScreenCapturer:
         self._lock = threading.Lock()
         self._latest: EncodedFrame | None = None
         self._seq = 0
+        self.last_frame_at: float | None = None
         self.monitors: list[dict] = []
         self._monitor_index = 0
         self.failed = False
@@ -98,6 +99,7 @@ class ScreenCapturer:
                         self._seq += 1
                         # Attach sequence via width/height already; seq tracked externally by host
                         self._latest = encoded
+                        self.last_frame_at = time.time()
                     if self.on_stats:
                         self.on_stats(
                             {

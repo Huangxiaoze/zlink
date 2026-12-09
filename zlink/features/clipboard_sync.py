@@ -110,15 +110,15 @@ class ClipboardBridge(QObject):
         self._send_packet(packet)
         self.status.emit("requested remote clipboard")
 
-    def handle_remote_payload(self, payload: bytes) -> None:
+    def handle_remote_payload(self, payload: bytes) -> bool:
         try:
             meta, blob = unpack_clipboard_message(payload)
         except Exception:
             log.exception("bad clipboard payload")
-            return
+            return False
         kind = meta.get("kind")
         if kind == "text":
-            self._apply_text(blob.decode("utf-8", errors="replace"))
+            return self._apply_text(blob.decode("utf-8", errors="replace"))
         elif kind == "file":
             self._apply_file_chunk(meta, blob)
         elif kind == "request":
@@ -126,6 +126,7 @@ class ClipboardBridge(QObject):
             QTimer.singleShot(0, self.push_now)
         else:
             log.debug("ignore clipboard kind=%s", kind)
+        return False
 
     def _on_data_changed(self) -> None:
         # Clipboard changed by any app — sync ASAP.
@@ -283,10 +284,10 @@ class ClipboardBridge(QObject):
             log.info("clipboard files sent: %d", sent)
             self.status.emit("clipboard files synced (%d)" % sent)
 
-    def _apply_text(self, text: str) -> None:
+    def _apply_text(self, text: str) -> bool:
         cb = self._app_clipboard()
         if cb is None:
-            return
+            return False
         self._suppress_sig = _text_sig(text)
         self._suppress_until = time.monotonic() + 2.0
         mode = self._clip_mode()
@@ -300,6 +301,7 @@ class ClipboardBridge(QObject):
         self._last_sig = self._suppress_sig
         log.info("clipboard text applied (%d chars)", len(text))
         self.status.emit("remote text -> local clipboard")
+        return True
 
     def _apply_file_chunk(self, meta: dict, blob: bytes) -> None:
         file_id = str(meta.get("id") or "")

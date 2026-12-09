@@ -1,5 +1,5 @@
 # Build ZLink for Windows:
-#   1) PyInstaller onedir  -> dist\ZLink\ZLink.exe
+#   1) PyInstaller        -> dist\ZLink\ZLink.exe + dist\ZLink\zlink-mcp.exe
 #   2) Inno Setup installer -> dist\ZLink-Setup-<version>.exe
 #
 # Usage:
@@ -46,12 +46,14 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
 }
 
 & .\.venv\Scripts\python.exe -m pip install -U pip
-& .\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-build.txt
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-build.txt -r requirements-mcp.txt
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $pyArgs = @("scripts\build.py")
 if ($Clean) { $pyArgs += "--clean" }
 if ($Console) { $pyArgs += "--console" }
-if ($OneFile -and $NoInstaller) { $pyArgs += "--onefile" }
+if ($OneFile) { $pyArgs += "--onefile" }
 
 $wantInstaller = -not $NoInstaller -and -not $OneFile
 if ($wantInstaller) {
@@ -81,13 +83,15 @@ if ($wantInstaller) {
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""
-if (Test-Path "dist\ZLink\ZLink.exe") {
+if ($OneFile) {
+    Write-Host "Portable: dist\ZLink.exe"
+    Write-Host "MCP     : dist\zlink-mcp.exe"
+}
+else {
     Write-Host "App     : dist\ZLink\ZLink.exe"
+    Write-Host "MCP     : dist\ZLink\zlink-mcp.exe"
 }
-$setup = Get-ChildItem "dist\ZLink-Setup-*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if ($setup) {
-    Write-Host "Installer: $($setup.FullName)"
-}
-elseif ($OneFile -and (Test-Path "dist\ZLink.exe")) {
-    Write-Host "Portable : dist\ZLink.exe"
+if ($wantInstaller) {
+    $setup = Get-ChildItem "dist\ZLink-Setup-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($setup) { Write-Host "Installer: $($setup.FullName)" }
 }

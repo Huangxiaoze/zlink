@@ -3,6 +3,7 @@
 ;
 ; Expected layout (repo root = remote/):
 ;   dist\ZLink\ZLink.exe   (PyInstaller onedir output)
+;   dist\ZLink\zlink-mcp.exe (standalone MCP server)
 ;   dist\ZLink-Setup-x.y.z.exe (this script's output)
 
 #ifndef MyAppVersion
@@ -59,7 +60,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
 [Files]
-Source: "{#RepoRoot}\dist\{#MyAppName}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#RepoRoot}\dist\{#MyAppName}\*"; DestDir: "{app}"; Excludes: "zlink-mcp.exe"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#RepoRoot}\dist\{#MyAppName}\zlink-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

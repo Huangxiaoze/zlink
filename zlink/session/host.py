@@ -2,19 +2,22 @@ from __future__ import annotations
 
 import logging
 import queue
+import sys
 import threading
 import time
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from typing import Any, Callable, Optional
 
 from .. import PROTOCOL_VERSION
 from ..core.config import HostConfig, StreamConfig
 from ..core.net import Connection, password_matches, serve_forever
-from ..core.protocol import MsgType, ProtocolError, decode_json, pack_frame_message
+from ..core.protocol import HEADER_SIZE, MsgType, ProtocolError, decode_json, pack_clipboard_message, pack_frame_message
 from ..features.devices import detect_os_label, remote_username
 from ..features.terminal_pty import FEATURE_TERMINAL, HostTerminalBridge
 from .capture import ScreenCapturer
 from .input_io import InputInjector
 from .pointer_sync import PointerAuthority
+from . import windows
 
 log = logging.getLogger(__name__)
 
@@ -122,6 +125,18 @@ class RemoteHost:
             return
 
         role = str(hello.get("role") or "client")
+        if role == "status":
+            try:
+                ready = bool(self._capturer.src_width and not self._capturer.failed)
+                self._hello_ack(conn, {
+                    "ok": True, "mode": "status", "ready": ready,
+                    "busy": self._session_lock.locked(), "input_allowed": self.config.allow_input,
+                    "paste_allowed": self._paste_allowed(),
+                    "last_frame_at": self._capturer.last_frame_at,
+                })
+            finally:
+                conn.close()
+            return
         with self._connections_lock:
             if self._stop.is_set():
                 conn.close()
@@ -155,7 +170,10 @@ class RemoteHost:
             conn.close()
             return
 
-        self._handle_desktop_client(conn, addr, hello)
+        try:
+            self._handle_desktop_client(conn, addr, hello)
+        finally:
+            self._session_lock.release()
 
     def _recv_hello(self, conn: Connection) -> Optional[dict[str, Any]]:
         frame = conn.recv_frame()
@@ -170,13 +188,15 @@ class RemoteHost:
         role = str(hello.get("role") or "client")
         # Probes use role=probe and intentionally send an empty password; still
         # advertise OS so the device list can show Windows / macOS / Ubuntu.
-        if role == "probe":
+        if role == "probe" and hello.get("desktop_status") is not True:
             self._hello_ack(conn, {"ok": False, "reason": "probe"})
             return None
         if not password_matches(self.config.net.password, str(hello.get("password", ""))):
             self._hello_ack(conn, {"ok": False, "reason": "auth_failed"})
             log.warning("auth failed")
             return None
+        if role == "probe":
+            hello["role"] = "status"
         return hello
 
     def _handle_terminal_client(self, conn: Connection, addr: tuple) -> None:
@@ -262,6 +282,10 @@ class RemoteHost:
                             (self.config.allow_terminal, FEATURE_TERMINAL),
                         ) if allowed
                     ] + ["session_tools"] + (
+                        ["paste_text"] if self._paste_allowed() else []
+                    ) + (
+                        ["window_control"] if sys.platform == "win32" and self.config.allow_input else []
+                    ) + (
                         ["file_resume"] if self.config.allow_files and self.file_notify is not None else []
                     ),
                     "input_allowed": self.config.allow_input,
@@ -346,7 +370,6 @@ class RemoteHost:
                 watchdog.join(timeout=2.0)
             self._pointer.reset()
             self._capturer.select_monitor(0)
-            self._session_lock.release()
             log.info("desktop client disconnected %s", addr)
 
     def _apply_quality(self, data: dict[str, Any]) -> None:
@@ -537,6 +560,67 @@ class RemoteHost:
                 break
             session_stop.wait(0.5)
 
+    def _paste_allowed(self) -> bool:
+        return bool(self.config.allow_input and self.config.allow_clipboard and self.clipboard_notify)
+
+    def _apply_paste_text(self, text: str) -> None:
+        notify = self.clipboard_notify
+        if notify is None:
+            raise RuntimeError("The GUI clipboard is unavailable")
+        packet = pack_clipboard_message({"kind": "text"}, text.encode("utf-8"))
+        applied: Future = Future()
+        try:
+            self.clipboard_in.put_nowait((packet[HEADER_SIZE:], applied))
+        except queue.Full as exc:
+            raise RuntimeError("The host clipboard queue is full") from exc
+        try:
+            notify()
+            if not applied.result(timeout=1.0):
+                raise RuntimeError("The host clipboard could not apply the text")
+        except FutureTimeout as exc:
+            raise RuntimeError("The host clipboard timed out. No paste shortcut was sent") from exc
+        finally:
+            applied.cancel()
+
+    def _apply_clipboard(self, payload: bytes) -> bool:
+        self.clipboard_applied.clear()
+        try:
+            self.clipboard_in.put_nowait(payload)
+        except queue.Full:
+            log.warning("clipboard_in full, drop packet")
+            return False
+        notify = self.clipboard_notify
+        if notify is None:
+            return False
+        try:
+            notify()
+        except Exception:
+            log.exception("clipboard_notify failed")
+            return False
+        if not self.clipboard_applied.wait(timeout=1.0):
+            log.warning("clipboard apply timeout")
+            return False
+        return True
+
+    def _mcp_desktop_request(self, data: dict, injector: InputInjector | None) -> dict:
+        op = data.get("op")
+        if not self.config.allow_input or injector is None:
+            raise PermissionError("Keyboard and mouse input are disabled on the host")
+        if op == "paste_text":
+            text = data.get("text")
+            if not isinstance(text, str) or not text or len(text) > 65536 or "\x00" in text:
+                raise ValueError("Paste text must contain 1 to 65536 characters and no NUL")
+            if not self._paste_allowed():
+                raise PermissionError("Paste requires clipboard sync on the GUI host")
+            self._apply_paste_text(text)
+            injector.paste("cmd" if sys.platform == "darwin" else "ctrl")
+            return {"paste_sent": True}
+        if sys.platform != "win32":
+            raise RuntimeError("Window control is available on Windows hosts")
+        if op == "list_windows":
+            return {"windows": windows.list_windows()}
+        return {"window": windows.focus_window(data.get("window_id"), data.get("query"))}
+
     def _recv_loop(
         self,
         conn: Connection,
@@ -572,25 +656,19 @@ class RemoteHost:
                         injector.release_all()
                     self._pointer.reset()
                     self._capturer.select_monitor(data.get("index"))
+                elif data.get("op") in ("paste_text", "list_windows", "focus_window"):
+                    try:
+                        result = self._mcp_desktop_request(data, injector)
+                        reply = {"ok": True, "result": result}
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        reply = {"ok": False, "error": str(exc)}
+                    conn.send_json(MsgType.SESSION, {
+                        "op": "desktop_result", "id": data.get("id"), **reply,
+                    })
             elif frame.type == MsgType.QUALITY:
                 self._apply_quality(decode_json(frame.payload))
             elif frame.type == MsgType.CLIPBOARD and self.config.allow_clipboard:
-                try:
-                    self.clipboard_in.put_nowait(frame.payload)
-                except queue.Full:
-                    log.warning("clipboard_in full, drop packet")
-                    continue
-                # Wait until GUI applies clipboard BEFORE injecting later keys
-                # (otherwise remote Ctrl+V pastes the old clipboard).
-                notify = self.clipboard_notify
-                if notify is not None:
-                    self.clipboard_applied.clear()
-                    try:
-                        notify()
-                    except Exception:
-                        log.exception("clipboard_notify failed")
-                    if not self.clipboard_applied.wait(timeout=1.0):
-                        log.warning("clipboard apply timeout")
+                self._apply_clipboard(frame.payload)
             elif frame.type == MsgType.FILE and self.config.allow_files and self.file_notify is not None:
                 while not session_stop.is_set() and not self._stop.is_set():
                     try:

@@ -168,6 +168,10 @@ class InputInjector:
         except Exception:
             log.exception("key inject failed key=%s action=%s", key_name, action)
 
+    def paste(self, modifier: str) -> None:
+        with self._keyboard.pressed(_resolve_key(modifier)):
+            self._keyboard.tap("v")
+
     def release_all_keys(self) -> None:
         """Release stuck keys (e.g. Alt left down after local Alt+Tab stole focus)."""
         stuck = list(self._pressed_keys)

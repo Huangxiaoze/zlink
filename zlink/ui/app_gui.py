@@ -1480,7 +1480,16 @@ class MainWindow(QMainWindow):
                         payload = host.clipboard_in.get_nowait()
                     except queue.Empty:
                         break
-                    bridge.handle_remote_payload(payload)
+                    if isinstance(payload, tuple):
+                        packet, applied = payload
+                        if applied.set_running_or_notify_cancel():
+                            try:
+                                applied.set_result(bridge.handle_remote_payload(packet))
+                            except Exception:
+                                log.exception("Host paste clipboard update failed")
+                                applied.set_result(False)
+                    else:
+                        bridge.handle_remote_payload(payload)
         finally:
             # Unblock host recv loop waiting for clipboard apply.
             host.clipboard_applied.set()

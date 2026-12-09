@@ -5,6 +5,8 @@ import argparse
 import logging
 import sys
 
+from zlink.mcp_cli import add_mcp_arguments
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -20,6 +22,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("gui", help="launch device-manager GUI (default)")
+
+    mcp = sub.add_parser("mcp", help="serve MCP tools for one ZLink desktop over stdio")
+    add_mcp_arguments(mcp)
 
     host = sub.add_parser("host", help="run controlled endpoint")
     host.add_argument("--bind", default="0.0.0.0", help="listen address")
@@ -51,6 +56,14 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     command = args.command or "gui"
+
+    if command == "mcp":
+        if getattr(sys, "frozen", False):
+            logging.error("Use the standalone zlink-mcp executable for packaged Windows builds.")
+            return 2
+        from zlink.mcp_cli import run
+
+        return run(args)
 
     if command == "gui":
         from zlink.ui.app_gui import run_app

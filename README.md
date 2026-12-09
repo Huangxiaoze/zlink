@@ -114,6 +114,40 @@ python main.py client --host <IP> --password <code>
 
 主题：设置 → 主题（浅色 / 深色 / 森绿），立即生效并写入本地配置。
 
+## MCP 接入 AI 助手
+
+ZLink 提供本地 stdio MCP 服务。AI 助手可以读取被控端默认显示器的截图，移动、单击、双击、拖动或滚动鼠标，发送按键、组合键和文本。
+
+1. 在被控电脑开启 ZLink 的本机远控，并在设置中启用「允许远程键鼠」。
+2. 在运行 AI 助手的 Windows 电脑上安装 ZLink。安装包会将 `zlink-mcp.exe` 放在 `ZLink.exe` 同一目录，默认是 `C:\Program Files\ZLink`。可执行文件已包含运行环境。
+3. 在支持本地 stdio 的 MCP 客户端中添加服务器。以下示例使用 `mcpServers` 格式。将 `command` 改为实际安装路径，`--host` 填被控端 IP。同一台电脑运行时填 `127.0.0.1`。默认端口是 `5959`，可通过 `--port` 指定。
+
+   ```json
+   {
+     "mcpServers": {
+       "zlink": {
+         "command": "C:/Program Files/ZLink/zlink-mcp.exe",
+         "args": ["--host", "192.168.1.20"],
+         "env": {
+           "ZLINK_MCP_PASSWORD": "被控端的连接验证码"
+         }
+       }
+     }
+   }
+   ```
+
+AI 助手会根据配置自动启动 `zlink-mcp.exe`。可先用 `desktop_status` 查看连接、会话占用、输入权限和最近一帧的时间（Unix 秒）。新版被控端可在不占用桌面会话的情况下返回状态。
+
+- `list_monitors` 列出显示器编号、尺寸和位置。用 `screenshot(monitor=编号)` 抓取对应屏幕，结果包含 JPEG 和其显示器编号、像素尺寸。鼠标工具使用相同的 `monitor` 参数，默认值为 `0`。坐标从左上角 `(0, 0)` 到右下角 `(1, 1)`。
+- `paste_text` 将文本写入被控端剪贴板并向当前焦点发送粘贴快捷键。适用于网址、中文和多行文本，需要在被控端 GUI 中启用键鼠和剪贴板权限，并会替换被控端的剪贴板内容。
+- `list_windows` 列出 Windows 被控端可见的窗口，包括标题、程序名、窗口 ID 和焦点状态。用 `focus_window` 按 ID 或唯一匹配的标题或程序名激活现有窗口。需要键鼠权限。若 Windows 拒绝切换前台，工具会返回错误。
+
+粘贴和窗口工具需要升级被控端。键鼠和粘贴工具返回的是发送结果，可以用截图确认应用实际响应。
+
+首次操作时建立 ZLink 会话。如果被控端报告 `busy`，请关闭正在使用该设备的查看窗口或让另一个助手调用 `disconnect`。使用完毕后调用 `disconnect` 可释放会话，退出 MCP 进程也会断开。MCP 进程的 stdio 在本地运行，连接被控端时使用 ZLink 原有的 TCP 协议，请在本机或可信网络内使用。
+
+从源码运行时，使用 Python 3.10+ 执行 `python -m pip install -r requirements-mcp.txt`，再让客户端启动 `python main.py mcp --host <被控端 IP>`。
+
 ## 打包可执行文件 / 安装包
 
 在**目标平台本机**打包（PyInstaller 交叉编译 Qt 应用不可靠）：
@@ -127,9 +161,9 @@ python main.py client --host <IP> --password <code>
 
 ### Windows 安装包（推荐）
 
-默认会生成：
+Windows 打包机需要 Python 3.10 或更新版本。默认生成：
 
-1. 应用目录：`dist/ZLink/ZLink.exe`
+1. 应用目录：`dist/ZLink/ZLink.exe` 与 `dist/ZLink/zlink-mcp.exe`
 2. 安装包：`dist/ZLink-Setup-<version>.exe`（Inno Setup）
 
 ```powershell
@@ -147,7 +181,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -NoInstaller
 ```
 
-单文件便携版（启动较慢，不含安装向导）：
+便携版输出两个独立可执行文件 `dist/ZLink.exe` 和 `dist/zlink-mcp.exe`：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -NoInstaller -OneFile
