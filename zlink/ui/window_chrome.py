@@ -9,7 +9,7 @@ from typing import Any, Optional
 from .app_icon import apply_app_icon
 from .qt_bind import (
     Antialiasing, DestinationIn, NoPen, QColor, QEvent, QGraphicsEffect,
-    QObject, QPixmap, QRectF, qt_enum_eq, widget_painter,
+    QObject, QPen, QPixmap, QRectF, qt_enum_eq, widget_painter,
 )
 from . import themes
 from .themes import ThemeColors
@@ -20,7 +20,7 @@ _Show = getattr(QEvent, "Show", None) or getattr(getattr(QEvent, "Type", None), 
 
 
 class RoundedCorners(QGraphicsEffect):
-    """Apply a soft alpha edge to the window contents, including child widgets."""
+    """Clip the window contents and paint a themed border along the rounded edge."""
 
     def __init__(self, parent: QObject) -> None:
         super().__init__(parent)
@@ -32,6 +32,8 @@ class RoundedCorners(QGraphicsEffect):
             return
 
         dpr = source.devicePixelRatio()
+        bounds = QRectF(0, 0, source.width() / dpr, source.height() / dpr)
+        radius = 14
         transparent = QColor(0, 0, 0, 0)
         if self._mask.size() != source.size() or self._mask.devicePixelRatio() != dpr:
             self._mask = QPixmap(source.size())
@@ -41,14 +43,17 @@ class RoundedCorners(QGraphicsEffect):
                 mask_painter.setRenderHint(Antialiasing, True)
                 mask_painter.setPen(NoPen)
                 mask_painter.setBrush(QColor(255, 255, 255))
-                bounds = QRectF(0, 0, source.width() / dpr, source.height() / dpr)
-                mask_painter.drawRoundedRect(bounds, 14, 14)
+                mask_painter.drawRoundedRect(bounds, radius, radius)
 
         result = QPixmap(source.size())
         result.setDevicePixelRatio(dpr)
         result.fill(transparent)
         with widget_painter(result) as clip_painter:
             clip_painter.drawPixmap(0, 0, source)
+            clip_painter.setRenderHint(Antialiasing, True)
+            # The alpha mask trims the outer half of the centered stroke.
+            clip_painter.setPen(QPen(QColor(themes.CURRENT.line), 2))
+            clip_painter.drawRoundedRect(bounds, radius, radius)
             clip_painter.setCompositionMode(DestinationIn)
             clip_painter.drawPixmap(0, 0, self._mask)
         painter.drawPixmap(0, 0, result)
