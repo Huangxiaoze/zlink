@@ -5,7 +5,7 @@ import sys
 from typing import Any, Optional, TYPE_CHECKING
 
 from pynput.keyboard import Controller as KeyController
-from pynput.keyboard import Key
+from pynput.keyboard import Key, KeyCode
 from pynput.mouse import Button
 from pynput.mouse import Controller as MouseController
 
@@ -148,25 +148,52 @@ class InputInjector:
         name_key = key_name.lower()
         try:
             if action in ("down", "type") and key_name in _ANGLE_BRACKET_CHARS:
-                _inject_angle_bracket(self._keyboard, key_name, self._pressed_keys)
+                key = self._event_key(key_name)
+                if isinstance(key, str):
+                    _inject_angle_bracket(self._keyboard, key_name, self._pressed_keys)
+                else:
+                    self._keyboard.tap(key)
                 return
             if action == "up" and key_name in _ANGLE_BRACKET_CHARS:
                 return
             if action == "down":
-                key = _resolve_key(key_name, self._pressed_keys)
+                key = self._event_key(key_name)
                 self._keyboard.press(key)
                 self._pressed_keys.add(key)
                 self._injected_by_name[name_key] = key
             elif action == "up":
                 key = self._injected_by_name.pop(name_key, None)
                 if key is None:
-                    key = _resolve_key(key_name, self._pressed_keys)
+                    key = self._event_key(key_name)
                 self._keyboard.release(key)
                 self._pressed_keys.discard(key)
             elif action == "type":
                 self._keyboard.type(key_name)
         except Exception:
-            log.exception("key inject failed key=%s action=%s", key_name, action)
+            log.warning("key injection failed (action=%s)", action)
+
+    def _event_key(self, name: str):
+        key = _resolve_key(name, self._pressed_keys)
+        if not sys.platform.startswith("linux") or not isinstance(key, str):
+            return key
+        if len(key) != 1 or not 0x21 <= ord(key) <= 0x7E:
+            return key
+        if _SPECIAL_KEYS["alt_gr"] in self._pressed_keys:
+            return key
+
+        # pynput's Xorg backend uses XTEST for vk keys and XSendEvent for strings.
+        mapping = getattr(self._keyboard, "keyboard_mapping", {})
+        keysym = ord(key)
+        entry = mapping.get(keysym)
+        if entry is None:
+            return key
+        _, required_modifiers = entry
+        shift_mask = int(_shift_held(self._pressed_keys))
+        # The viewer sends lowercase letters and base digits plus physical modifiers.
+        is_base_key = "a" <= key <= "z" or "0" <= key <= "9"
+        if required_modifiers == shift_mask or (is_base_key and required_modifiers == 0):
+            return KeyCode.from_vk(keysym)
+        return key
 
     def paste(self, modifier: str) -> None:
         with self._keyboard.pressed(_resolve_key(modifier)):
